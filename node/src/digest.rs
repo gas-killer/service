@@ -240,6 +240,12 @@ impl DigestResolver {
             warn!(height, "task has no block height; declining to commit");
             return None;
         }
+        if task.block_hash.is_zero() {
+            // Deterministic too: the digest commits to the anchor's hash, so a task without one
+            // can't be signed by anyone.
+            warn!(height, "task has no anchor block hash; declining to commit");
+            return None;
+        }
 
         let deadline = ::tokio::time::Instant::from_std(deadline);
         let mut backoff = INITIAL_RETRY_BACKOFF;
@@ -402,6 +408,7 @@ impl DigestResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::primitives::B256;
     use gas_killer_common::{DeterministicFailure, TraceRuntime, ValidatorMetrics};
 
     /// A task every honest node rejects the same way gets no commit, so it can never reach a
@@ -447,10 +454,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let task = GasKillerTaskData {
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
         let unrelated = GasKillerTaskData {
             block_height: 2,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
 
@@ -501,6 +510,7 @@ mod tests {
         let (resolver, metrics, runtime) = resolver_with_metrics(&url);
         let task = GasKillerTaskData {
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
         let started = Instant::now();
@@ -537,6 +547,7 @@ mod tests {
         );
         let task = GasKillerTaskData {
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
 
@@ -553,6 +564,7 @@ mod tests {
         GasKillerTaskData {
             transition_index,
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         }
     }
@@ -582,7 +594,7 @@ mod tests {
     async fn a_later_attempt_of_a_height_reuses_its_digest() {
         let (resolver, metrics, runtime) = resolver_with_metrics("http://localhost:1");
         let task = task_at(3);
-        let digest = task.build_payload_hash(&[0xaa]);
+        let digest = task.build_payload_hash(&[0xaa], gas_killer_common::TraceGas::default());
         fill(&resolver, 7, &task, digest).await;
 
         assert!(matches!(resolver.claim(7, &task, None).await, Claim::Known(d) if d == digest));
@@ -614,7 +626,7 @@ mod tests {
     async fn a_concurrent_attempt_waits_on_the_running_trace() {
         let (resolver, metrics, runtime) = resolver_with_metrics("http://localhost:1");
         let task = task_at(3);
-        let digest = task.build_payload_hash(&[0xaa]);
+        let digest = task.build_payload_hash(&[0xaa], gas_killer_common::TraceGas::default());
         let Claim::Trace(mut turn) = resolver.claim(7, &task, None).await else {
             panic!("nothing is traced yet");
         };
@@ -674,7 +686,13 @@ mod tests {
     async fn a_digest_is_not_reused_for_another_task_or_height() {
         let (resolver, _metrics, runtime) = resolver_with_metrics("http://localhost:1");
         let task = task_at(3);
-        fill(&resolver, 7, &task, task.build_payload_hash(&[0xaa])).await;
+        fill(
+            &resolver,
+            7,
+            &task,
+            task.build_payload_hash(&[0xaa], gas_killer_common::TraceGas::default()),
+        )
+        .await;
 
         assert!(matches!(
             resolver.claim(7, &task_at(4), None).await,
@@ -699,8 +717,20 @@ mod tests {
     async fn a_pruned_session_drops_its_digest() {
         let (resolver, metrics, runtime) = resolver_with_metrics("http://localhost:1");
         let task = task_at(3);
-        fill(&resolver, 7, &task, task.build_payload_hash(&[0xaa])).await;
-        fill(&resolver, 9, &task, task.build_payload_hash(&[0xbb])).await;
+        fill(
+            &resolver,
+            7,
+            &task,
+            task.build_payload_hash(&[0xaa], gas_killer_common::TraceGas::default()),
+        )
+        .await;
+        fill(
+            &resolver,
+            9,
+            &task,
+            task.build_payload_hash(&[0xbb], gas_killer_common::TraceGas::default()),
+        )
+        .await;
         assert_eq!(
             metric(&metrics, "gas_killer_evmsketch_digest_cache_entries").as_deref(),
             Some("2")
@@ -731,7 +761,7 @@ mod tests {
     async fn a_resolve_behind_a_running_trace_returns_its_digest() {
         let (resolver, _metrics, runtime) = resolver_with_metrics("http://127.0.0.1:1");
         let task = task_at(3);
-        let digest = task.build_payload_hash(&[0x01, 0x02]);
+        let digest = task.build_payload_hash(&[0x01, 0x02], gas_killer_common::TraceGas::default());
         let Claim::Trace(mut turn) = resolver.claim(7, &task, None).await else {
             panic!("nothing is traced yet");
         };
@@ -913,6 +943,7 @@ mod tests {
         let (resolver, metrics, runtime) = resolver_with_metrics(&url);
         let task = GasKillerTaskData {
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
         let started = Instant::now();
@@ -957,6 +988,7 @@ mod tests {
         );
         let task = GasKillerTaskData {
             block_height: 1,
+            block_hash: B256::repeat_byte(1),
             ..Default::default()
         };
         let round_ends = Instant::now() + Duration::from_millis(300);

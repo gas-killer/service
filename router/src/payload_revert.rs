@@ -82,6 +82,11 @@ const KNOWN_REVERTS: &[KnownRevert] = &[
         "the target's stateTransitionCount has moved past this payload; request a fresh payload"
     ),
     known_revert!(
+        GasKillerSDK::MissingInputsHash,
+        "the payload's inputsHash is zero; an SDK v0.3.0 target refuses a transition whose traced \
+         inputs aren't committed, so the router or the payload is out of date"
+    ),
+    known_revert!(
         GasKillerSDK::InsufficientBatchValue,
         "a batch was sent with less ETH than the transitions it applies carry"
     ),

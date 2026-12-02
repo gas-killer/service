@@ -13,7 +13,8 @@ use gas_killer_common::bindings::gaskillersdk::GasKillerSDK;
 use gas_killer_common::bindings::schnorrstakeregistry::ISchnorrStakeRegistry;
 use gas_killer_common::bindings::{GAS_KILLER_INTERFACE_ID, GAS_KILLER_NESTED_INTERFACE_ID};
 use gas_killer_common::{
-    BundleProof, NestedBundle, NestedFrame, NestedSpec, PayloadView, TaskBundle, TreeTrace,
+    BundleProof, NestedBundle, NestedFrame, NestedSpec, PayloadView, TaskBundle, TraceContext,
+    TraceGas, TreeTrace,
 };
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -57,6 +58,8 @@ struct PreparedSchnorr<P> {
     storage_updates: Bytes,
     transition_index: u64,
     target_function: FixedBytes<4>,
+    /// The task's inputs commitment, signed inside `msg_hash` and passed to `verifyAndUpdate`.
+    inputs_hash: FixedBytes<32>,
     s: U256,
     r_addr: Address,
     non_signers: Vec<Address>,
@@ -322,9 +325,9 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         s: U256,
         r_addr: Address,
         non_signers: Vec<Address>,
-        task_data: Option<&GasKillerTaskData>,
+        traced: Option<(&GasKillerTaskData, TraceGas)>,
     ) -> Result<PreparedSchnorr<P>> {
-        let task_data = task_data
+        let (task_data, gas) = traced
             .ok_or_else(|| anyhow::anyhow!("Task data is required for gas killer verification"))?;
 
         let chain_id: u64 = task_data.chain_id;
@@ -336,6 +339,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         let storage_updates = task_data.storage_updates.clone();
         let transition_index = task_data.transition_index;
         let target_function = task_data.function_selector();
+        let inputs_hash = task_data.inputs_hash(gas);
         let target_addr = task_data.target_address;
         let from_address = task_data.from_address;
         let value = task_data.value;
@@ -348,7 +352,9 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             async {
                 let hash_preflight_start = Instant::now();
                 let expected_hash = FixedBytes::<32>::from(
-                    task_data.build_payload_hash(storage_updates.as_ref()).0,
+                    task_data
+                        .build_payload_hash(storage_updates.as_ref(), gas)
+                        .0,
                 );
                 if let Some(m) = &metrics {
                     m.executor_hash_preflight_seconds
@@ -375,15 +381,16 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             ));
         }
 
-        // Only a target reporting the SDK v0.2.0 interface (ERC-165) can apply the program.
+        // Only a target reporting the SDK v0.3.0 interface (ERC-165) signs the inputs commitment
+        // the quorum signed, so only it can settle the round.
         if !supports_result? {
             warn!(
                 interface_id = %GAS_KILLER_INTERFACE_ID,
-                "Target contract does not report the Gas Killer SDK v0.2.0 interface"
+                "Target contract does not report the Gas Killer SDK v0.3.0 interface"
             );
             return Err(anyhow::anyhow!(
-                "Target contract does not report the Gas Killer SDK v0.2.0 interface ({}); a \
-                 target built from SDK v0.1.0 or earlier must be upgraded",
+                "Target contract does not report the Gas Killer SDK v0.3.0 interface ({}); a \
+                 target built from SDK v0.2.0 or earlier must be upgraded",
                 GAS_KILLER_INTERFACE_ID
             ));
         }
@@ -399,6 +406,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             storage_updates,
             transition_index,
             target_function,
+            inputs_hash,
             s,
             r_addr,
             non_signers,
@@ -419,7 +427,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         s: U256,
         r_addr: Address,
         non_signers: Vec<Address>,
-        task_data: Option<&GasKillerTaskData>,
+        traced: Option<(&GasKillerTaskData, TraceGas)>,
     ) -> Result<ExecutionResult> {
         let prepared = self
             .prepare_schnorr(
@@ -428,7 +436,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 s,
                 r_addr,
                 non_signers,
-                task_data,
+                traced,
             )
             .await?;
         let PreparedSchnorr {
@@ -439,6 +447,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             storage_updates,
             transition_index,
             target_function,
+            inputs_hash,
             s,
             r_addr,
             non_signers,
@@ -468,6 +477,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 storage_updates,
                 U256::from(transition_index),
                 target_function,
+                inputs_hash,
                 s,
                 r_addr,
                 non_signers,
@@ -619,8 +629,11 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         s: U256,
         r_addr: Address,
         non_signers: Vec<Address>,
-        task_data: Option<&GasKillerTaskData>,
+        traced: Option<(&GasKillerTaskData, TraceGas)>,
     ) -> Result<RenderedRound> {
+        let (trace_height, trace_hash, gas) = traced
+            .map(|(t, gas)| (t.block_height, t.block_hash, gas))
+            .unwrap_or_default();
         let prepared = self
             .prepare_schnorr(
                 msg_hash,
@@ -628,7 +641,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 s,
                 r_addr,
                 non_signers,
-                task_data,
+                traced,
             )
             .await?;
         let PreparedSchnorr {
@@ -642,6 +655,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             storage_updates,
             transition_index,
             target_function,
+            inputs_hash,
             s,
             r_addr,
             non_signers,
@@ -656,6 +670,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 storage_updates.clone(),
                 U256::from(transition_index),
                 target_function,
+                inputs_hash,
                 s,
                 r_addr,
                 non_signers.clone(),
@@ -706,6 +721,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             transition_index,
             target_address: target_addr,
             target_function,
+            inputs_hash,
             storage_updates,
             chain_id,
             value,
@@ -717,6 +733,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             },
             nested: None,
             pinned: BTreeSet::new(),
+            trace: Some(TraceContext::current(trace_height, trace_hash, gas, None)),
         };
         Ok(RenderedRound { payload, bundle })
     }
@@ -776,6 +793,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             },
             transitionIndex: U256::from(task.transition_index),
             targetFunction: target_function,
+            inputsHash: task.inputs_hash(tree.gas),
             storageUpdates: tree.root_program.clone(),
             proof: encoded.root_proof.clone(),
             children: encoded.root_children.clone(),
@@ -819,6 +837,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             transition_index: task.transition_index,
             target_address: task.target_address,
             target_function,
+            inputs_hash: task.inputs_hash(tree.gas),
             storage_updates: tree.root_program.clone(),
             chain_id,
             value,
@@ -846,19 +865,25 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                     .collect(),
             }),
             pinned: BTreeSet::new(),
+            trace: Some(TraceContext::current(
+                task.block_height,
+                task.block_hash,
+                tree.gas,
+                Some(spec.expiry_block),
+            )),
         };
         Ok(RenderedRound { payload, bundle })
     }
 
-    /// Checks every frame contract reports the nested interface and the v0.2.0 core interface,
+    /// Checks every frame contract reports the nested interface and the v0.3.0 core interface,
     /// and shares the root's registry, whose approval is the only one a nested frame will find.
     ///
-    /// The nested interface ID didn't change in v0.2.0, so only the core ID tells a v0.2.0 frame
-    /// from an older one. Every frame's program is encoded in the v0.2.0 layout (the analyzer emits
-    /// no other), which an older SDK can't decode once it carries a `CALL` or a check op, and an
-    /// older SDK applies it without v0.2.0's storage guard and call policy. A v0.2.0 root also
-    /// binds the chain id into its leaf, which an older root doesn't. So, as on the flat path, only
-    /// v0.2.0 contracts are routed.
+    /// Both IDs moved in v0.3.0, when the root leaf gained the inputs commitment; the core ID is
+    /// the one checked for every frame. Every frame's program is encoded in the v0.2.0+ layout
+    /// (the analyzer emits no other), which an older SDK can't decode once it carries a `CALL` or a
+    /// check op, and an older SDK applies it without the storage guard and call policy. A v0.3.0
+    /// root binds the chain id and the inputs commitment into its leaf, which an older root
+    /// doesn't. So, as on the flat path, only v0.3.0 contracts are routed.
     async fn preflight_tree(
         &self,
         provider: &P,
@@ -889,9 +914,9 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 .await?
             {
                 bail!(
-                    "frame contract {contract} does not report the Gas Killer SDK v0.2.0 interface \
-                     ({GAS_KILLER_INTERFACE_ID}); its SDK predates v0.2.0, so it can't apply a \
-                     v0.2.0 frame"
+                    "frame contract {contract} does not report the Gas Killer SDK v0.3.0 interface \
+                     ({GAS_KILLER_INTERFACE_ID}); its SDK predates v0.3.0, so it can't apply a \
+                     v0.3.0 frame"
                 );
             }
             let registry =
@@ -946,18 +971,31 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             (Traced::Tree(tree), Some(spec)) if tree.is_nested() => {
                 let mut rendered = self.render_tree_payload(&task, tree, spec, proof).await?;
                 rendered.bundle.pinned = traced.counter_moves(task.target_address);
+                if let Some(trace) = rendered.bundle.trace.as_mut() {
+                    trace.traced_hash = traced.anchor_hash();
+                }
                 Ok(rendered)
             }
             _ => {
-                self.render_schnorr_payload(
-                    proof.msg_hash,
-                    proof.current_block_number,
-                    proof.s,
-                    proof.r_addr,
-                    proof.non_signers,
-                    Some(&task),
-                )
-                .await
+                let mut rendered = self
+                    .render_schnorr_payload(
+                        proof.msg_hash,
+                        proof.current_block_number,
+                        proof.s,
+                        proof.r_addr,
+                        proof.non_signers,
+                        Some((&task, traced.gas())),
+                    )
+                    .await?;
+                // A one-frame tree settles flat, but its program came from the frame tracer, so a
+                // re-execution must trace it as a tree again.
+                if let Some(trace) = rendered.bundle.trace.as_mut() {
+                    trace.traced_hash = traced.anchor_hash();
+                    if let (Traced::Tree(_), Some(spec)) = (&traced, dispatched.nested) {
+                        trace.traced_as_tree(spec.expiry_block);
+                    }
+                }
+                Ok(rendered)
             }
         }
     }
@@ -1255,7 +1293,9 @@ mod tests {
             },
             nested: None,
             chain: gas_killer_common::ChainRole::L1,
-            trace: RouterTrace::finished(trace.map(Traced::Flat)),
+            trace: RouterTrace::finished(
+                trace.map(|program| Traced::Flat(program, TraceGas::default(), None)),
+            ),
         }
     }
 
@@ -1275,10 +1315,14 @@ mod tests {
             from_address: Address::from([0x22; 20]),
             value: U256::ZERO,
             block_height: 1,
+            block_hash: Default::default(),
             chain_id: 1,
         };
-        let msg_hash =
-            FixedBytes::<32>::from(task_data.build_payload_hash(storage_updates.as_ref()).0);
+        let msg_hash = FixedBytes::<32>::from(
+            task_data
+                .build_payload_hash(storage_updates.as_ref(), TraceGas::default())
+                .0,
+        );
         (task_data, msg_hash)
     }
 
@@ -1374,8 +1418,11 @@ mod tests {
             ..task_data
         };
         // The digest binds the value, so the quorum's digest is the valued one.
-        let msg_hash =
-            FixedBytes::<32>::from(task_data.build_payload_hash(&task_data.storage_updates).0);
+        let msg_hash = FixedBytes::<32>::from(
+            task_data
+                .build_payload_hash(&task_data.storage_updates, TraceGas::default())
+                .0,
+        );
 
         let asserter = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
@@ -1419,8 +1466,11 @@ mod tests {
             value: U256::from(1u64),
             ..task_data
         };
-        let msg_hash =
-            FixedBytes::<32>::from(task_data.build_payload_hash(&task_data.storage_updates).0);
+        let msg_hash = FixedBytes::<32>::from(
+            task_data
+                .build_payload_hash(&task_data.storage_updates, TraceGas::default())
+                .0,
+        );
         let asserter = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
         push_supports_interface(&asserter, true);
@@ -1433,7 +1483,7 @@ mod tests {
                 U256::from(42u64),
                 Address::from([0x44; 20]),
                 vec![],
-                Some(&task_data),
+                Some((&task_data, TraceGas::default())),
             )
             .await
             .expect_err("a valued task must not be broadcast from the router wallet");
@@ -1812,6 +1862,7 @@ mod tests {
             task_data,
             vec![root, callee],
             BTreeSet::from([task_data.target_address, CALLEE]),
+            TraceGas::default(),
             spec,
         )
         .unwrap()
@@ -1950,7 +2001,7 @@ mod tests {
             )
             .await
             .expect_err("an older frame contract is refused");
-        assert!(err.to_string().contains("v0.2.0"), "{err:#}");
+        assert!(err.to_string().contains("v0.3.0"), "{err:#}");
         let task = store.get_task(&task.id).await.unwrap().unwrap();
         assert!(task.payload.is_none(), "no payload is rendered");
     }

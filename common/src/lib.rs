@@ -27,15 +27,16 @@ pub use config::{
 };
 pub use metrics::ConfigMetrics;
 pub use nested::{NestedSpec, TreeTrace, build_tree_trace, nested_expiry};
-pub use payload::{BundleProof, NestedBundle, NestedFrame, PayloadView, TaskBundle};
+pub use payload::{BundleProof, NestedBundle, NestedFrame, PayloadView, TaskBundle, TraceContext};
 pub use providers::{
     build_read_providers, chain_rpc_urls_from_env, log_sim_endpoints, sim_rpc_urls_from_env,
 };
-pub use task_data::GasKillerTaskData;
+pub use task_data::{AnchorMoved, GasKillerTaskData, TraceGas, anchor_moved};
 pub use trace_pool::{TracePool, TraceRuntime};
 pub use validator::{
-    DeterministicFailure, DigestKey, GasKillerValidator, ValidationErrorClass, ValidatorMetrics,
-    digest_key,
+    AppliesNothing, DeterministicFailure, DigestKey, FlatTrace, GasKillerValidator,
+    NothingToSignUnder, Retrace, ValidationErrorClass, ValidatorMetrics, digest_key,
+    has_nothing_to_sign, nothing_to_sign_under,
 };
 
 // Re-export provider types for convenience

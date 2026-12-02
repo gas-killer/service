@@ -3622,7 +3622,7 @@ dependencies = [
 [[package]]
 name = "ethereum-consensus"
 version = "0.1.1"
-source = "git+https://github.com/succinctlabs/ethereum-consensus?branch=dev#f71fed81d87c8efa811e3bcfd09f37f68cb37242"
+source = "git+https://github.com/succinctlabs/ethereum-consensus?branch=dev#9ef57a9bf39431b9023fab2460be19df58dd4205"
 dependencies = [
  "blst",
  "bs58 0.4.0",
@@ -4012,7 +4012,7 @@ checksum = "42012b0f064e01aa58b545fe3727f90f7dd4020f4a3ea735b50344965f5a57e9"
 [[package]]
 name = "gas-analyzer-core"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=7e330da2a89142f13b4cdb20a476b4b49143d28f#7e330da2a89142f13b4cdb20a476b4b49143d28f"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types",
@@ -4028,7 +4028,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-estimator"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=7e330da2a89142f13b4cdb20a476b4b49143d28f#7e330da2a89142f13b4cdb20a476b4b49143d28f"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -4045,7 +4045,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-evmsketch"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=7e330da2a89142f13b4cdb20a476b4b49143d28f#7e330da2a89142f13b4cdb20a476b4b49143d28f"
 dependencies = [
  "alloy",
  "alloy-eips",
@@ -4074,7 +4074,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-rpc"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=7e330da2a89142f13b4cdb20a476b4b49143d28f#7e330da2a89142f13b4cdb20a476b4b49143d28f"
 dependencies = [
  "alloy",
  "alloy-eips",

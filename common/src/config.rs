@@ -447,6 +447,43 @@ pub fn state_encoding() -> gas_analyzer::StateEncoding {
     parse_state_encoding(env::var("STATE_ENCODING").ok().as_deref())
 }
 
+/// The one accepted `STATE_ENCODING` spelling for `encoding`, as recorded with each round.
+pub fn state_encoding_label(encoding: gas_analyzer::StateEncoding) -> &'static str {
+    match encoding {
+        gas_analyzer::StateEncoding::Legacy => "legacy",
+        gas_analyzer::StateEncoding::Canonical => "canonical",
+        gas_analyzer::StateEncoding::PrestateNet => "prestate-net",
+    }
+}
+
+/// The gas-analyzer revision this build links, from `Cargo.lock` (see `common/build.rs`).
+/// Recorded with each round: the analyzer derives every signed program, so only a router on the
+/// same revision can re-execute one faithfully. `unknown` when the lockfile had no entry.
+pub const GAS_ANALYZER_REV: &str = env!("GAS_ANALYZER_REV");
+
+/// The nesting cost model every tree trace prices frames with. Changing it changes which calls
+/// split, and so the signed bytes: a fleet-wide rollout.
+pub const NESTING_COST_MODEL: gas_analyzer::nested::NestingCostModel =
+    gas_analyzer::nested::NESTING_COST_MODEL_V1;
+
+/// [`NESTING_COST_MODEL`] spelled out, as recorded with each round traced as a tree. Its values
+/// rather than a name, so a change to them can't keep the label.
+pub fn nesting_cost_model_label() -> String {
+    let model = NESTING_COST_MODEL;
+    format!(
+        "frame_overhead_gas={},witness_byte_gas={},witness_byte_gas_per_level={}",
+        model.frame_overhead_gas, model.witness_byte_gas, model.witness_byte_gas_per_level
+    )
+}
+
+/// The one accepted `GK_SIM_PROFILE` spelling for `profile`, as recorded with each round.
+pub fn sim_profile_label(profile: gas_analyzer::SimProfile) -> &'static str {
+    match profile {
+        gas_analyzer::SimProfile::Chain => "chain",
+        gas_analyzer::SimProfile::Unbounded => "unbounded",
+    }
+}
+
 /// Parses the `STATE_ENCODING` value (case-insensitive, trimmed). `None` / empty →
 /// `Legacy`. Panics on an unrecognized value rather than silently diverging the
 /// node's and router's digests.
@@ -988,6 +1025,17 @@ impl SpeculativePrebuildConfig {
 
 #[cfg(test)]
 mod tests {
+    /// The build embeds the analyzer commit `Cargo.lock` pins, never `unknown` in this workspace.
+    #[test]
+    fn the_analyzer_revision_is_the_locked_commit() {
+        let lock = include_str!("../../Cargo.lock");
+        assert_eq!(GAS_ANALYZER_REV.len(), 40, "{GAS_ANALYZER_REV}");
+        assert!(
+            lock.contains(&format!("#{GAS_ANALYZER_REV}\"")),
+            "{GAS_ANALYZER_REV} is not a locked gas-analyzer source"
+        );
+    }
+
     use super::*;
     use std::time::Duration;
 

@@ -1051,7 +1051,11 @@ mod tests {
     fn trace_taking(after: Duration) -> RouterTrace {
         RouterTrace::spawn(async move {
             tokio::time::sleep(after).await;
-            Ok(Traced::Flat(alloy_primitives::Bytes::new()))
+            Ok(Traced::Flat(
+                alloy_primitives::Bytes::new(),
+                gas_killer_common::TraceGas::default(),
+                None,
+            ))
         })
     }
 

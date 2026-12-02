@@ -3934,6 +3934,7 @@ mod tests {
                 transition_index,
                 target_address: Address::from([0x11; 20]),
                 target_function: alloy_primitives::FixedBytes::<4>::ZERO,
+                inputs_hash: alloy_primitives::B256::ZERO,
                 storage_updates: alloy_primitives::Bytes::new(),
                 chain_id: 31337,
                 value: U256::ZERO,
@@ -3945,6 +3946,7 @@ mod tests {
                 },
                 nested: None,
                 pinned: Default::default(),
+                trace: None,
             }
         }
 

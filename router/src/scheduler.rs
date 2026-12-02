@@ -15,7 +15,7 @@
 //! head rather than at its client's block.
 
 use crate::height_metrics::HeightObserver;
-use crate::metrics::{MetricsCollector, operator_labels};
+use crate::metrics::{HeightOutcome, MetricsCollector, operator_labels};
 use crate::schnorr_coordinator::{Permit, SchnorrCoordinator, SessionOutcome, SignGate, clock_tip};
 use crate::schnorr_submitter::SchnorrSubmitter;
 use crate::sequencer::{DispatchedTask, QueuedTask, TaskDispatcher, TaskQueue, Traced};
@@ -518,6 +518,24 @@ where
             );
             return SessionEnd::channel_closed();
         };
+        // The task is bound to its anchor's hash. A round that failed while that block was being
+        // reorged out (the router's trace saw the new block, or every node declined the old one)
+        // can't succeed at that anchor, so the task re-anchors at head, once.
+        if may_reorg_requeue(&outcome, &queued)
+            && anchor_reorged(self.dispatcher.validator(), &dispatched).await
+        {
+            info!(
+                height,
+                task_id = dispatched.task_id,
+                block_height = dispatched.task.block_height,
+                "anchor block was reorged out; re-queuing the task to re-anchor at head"
+            );
+            self.observer.finish(height, HeightOutcome::Reorged);
+            return SessionEnd {
+                requeue: Some(reorg_requeue(queued)),
+                ..SessionEnd::settled()
+            };
+        }
         let deferred = match &outcome {
             SessionOutcome::Deferred(lock_set) => Some(lock_set.clone()),
             _ => None,
@@ -593,6 +611,81 @@ where
             ..SessionEnd::settled()
         }
     }
+}
+
+/// Whether a session that ended in `outcome` may be re-queued to re-anchor, if its anchor turns
+/// out reorged: only a failed trace or a timeout can be the reorg's doing, and only once per task.
+fn may_reorg_requeue(outcome: &SessionOutcome, queued: &QueuedTask) -> bool {
+    matches!(
+        outcome,
+        SessionOutcome::TraceFailed(_) | SessionOutcome::TimedOut
+    ) && !queued.reorg_requeued
+}
+
+/// `queued`, to be traced again at head, and never re-queued for a reorg again.
+fn reorg_requeue(queued: QueuedTask) -> QueuedTask {
+    QueuedTask {
+        reanchor: true,
+        reorg_requeued: true,
+        ..queued
+    }
+}
+
+/// How long the reorg check after a failed round waits for a block at the anchor's height.
+const REORG_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often it looks for one meanwhile.
+const REORG_CHECK_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether the chain RPC no longer has `dispatched`'s anchor block at its height.
+///
+/// No block at that height proves nothing: a reorg may have shortened the chain below it, or a
+/// backend behind a load balancer may not have imported it yet. So the check waits for a block
+/// there to compare, within [`REORG_CHECK_WINDOW`], which also bounds an RPC that never answers.
+/// A failed read ends it at once: the RPC is then likely why the round failed, and waiting on it
+/// would only hold the session.
+async fn anchor_reorged(validator: &GasKillerValidator, dispatched: &DispatchedTask) -> bool {
+    let Some(provider) = validator.chain_provider(dispatched.chain) else {
+        return false;
+    };
+    let read = hash_at_height(
+        provider,
+        dispatched.task.block_height,
+        REORG_CHECK_WINDOW,
+        REORG_CHECK_POLL,
+    )
+    .await;
+    hash_moved(read, dispatched.task.block_hash)
+}
+
+/// The hash of the block at `height`, waiting up to `window` (polling every `poll`) while there is
+/// none, but failing at once on a read error.
+async fn hash_at_height(
+    provider: &impl alloy::providers::Provider,
+    height: u64,
+    window: std::time::Duration,
+    poll: std::time::Duration,
+) -> anyhow::Result<alloy_primitives::B256> {
+    let read = async {
+        loop {
+            match provider.get_block_by_number(height.into()).await {
+                Ok(Some(block)) => return Ok(block.header.hash),
+                Ok(None) => tokio::time::sleep(poll).await,
+                Err(e) => return Err(anyhow::anyhow!("reading block {height}: {e}")),
+            }
+        }
+    };
+    tokio::time::timeout(window, read)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no block {height} within {window:?}")))
+}
+
+/// Whether `read`, the chain's hash at a task's anchor height now, differs from its signed
+/// `anchor`. A failed read counts as no: the task then fails as it would have.
+fn hash_moved(
+    read: anyhow::Result<alloy_primitives::B256>,
+    anchor: alloy_primitives::B256,
+) -> bool {
+    matches!(read, Ok(hash) if hash != anchor)
 }
 
 /// The last block a rendered payload's locks are held to, or `None` when they go at render.
@@ -995,6 +1088,7 @@ mod tests {
             transition_index: 3,
             target_address: Address::from([1; 20]),
             target_function: alloy_primitives::FixedBytes::ZERO,
+            inputs_hash: Default::default(),
             storage_updates: alloy_primitives::Bytes::new(),
             chain_id: 1,
             value: U256::ZERO,
@@ -1002,6 +1096,7 @@ mod tests {
             proof: BundleProof::Retired,
             nested: None,
             pinned: BTreeSet::new(),
+            trace: None,
         };
         assert_eq!(bundle_hold(&bundle), (contracts(&[1]), 119));
 
@@ -1049,7 +1144,14 @@ mod tests {
         let spec = NestedSpec { expiry_block: 140 };
         let traced = |frames| {
             Ok(Traced::Tree(Arc::new(
-                build_tree_trace(&task, frames, BTreeSet::new(), &spec).unwrap(),
+                build_tree_trace(
+                    &task,
+                    frames,
+                    BTreeSet::new(),
+                    gas_killer_common::TraceGas::default(),
+                    &spec,
+                )
+                .unwrap(),
             )))
         };
         let callee = Address::from([2; 20]);
@@ -1062,7 +1164,11 @@ mod tests {
             }));
         let tree = traced(vec![root, frame(callee, vec![])]);
         let one_frame = traced(vec![frame(task.target_address, vec![])]);
-        let flat = Ok(Traced::Flat(alloy_primitives::Bytes::new()));
+        let flat = Ok(Traced::Flat(
+            alloy_primitives::Bytes::new(),
+            gas_killer_common::TraceGas::default(),
+            None,
+        ));
 
         assert_eq!(tree_hold_until(Some(spec), &tree, 119), Some(140));
         assert_eq!(tree_hold_until(Some(spec), &tree, 150), Some(150));
@@ -1087,6 +1193,84 @@ mod tests {
             "an unread count holds the locks"
         );
         assert!(may_still_land(3, 119, None, None));
+    }
+
+    /// A failed trace or a timeout at a reorged anchor re-queues the task once, to re-anchor at
+    /// head; any other ending, a second reorg, or an unreadable hash does not.
+    #[test]
+    fn a_session_at_a_reorged_anchor_is_requeued_once() {
+        use alloy_primitives::B256;
+
+        let task = queued("t", 1);
+        assert!(may_reorg_requeue(
+            &SessionOutcome::TraceFailed("anchor mismatch".into()),
+            &task
+        ));
+        assert!(may_reorg_requeue(&SessionOutcome::TimedOut, &task));
+        assert!(!may_reorg_requeue(
+            &SessionOutcome::Refused("stale".into()),
+            &task
+        ));
+        assert!(!may_reorg_requeue(
+            &SessionOutcome::Deferred(BTreeSet::new()),
+            &task
+        ));
+
+        let requeued = reorg_requeue(task);
+        assert_eq!(requeued.task_id, "t");
+        assert!(requeued.reanchor, "traced again at head");
+        assert!(
+            !may_reorg_requeue(&SessionOutcome::TimedOut, &requeued),
+            "only once per task"
+        );
+
+        let anchor = B256::repeat_byte(1);
+        assert!(hash_moved(Ok(B256::repeat_byte(2)), anchor));
+        assert!(!hash_moved(Ok(anchor), anchor));
+        assert!(
+            !hash_moved(Err(anyhow::anyhow!("rpc down")), anchor),
+            "an unread hash fails the task as it would have"
+        );
+    }
+
+    /// The reorg check waits out a missing block, but not a failing RPC.
+    #[tokio::test(start_paused = true)]
+    async fn the_reorg_check_waits_for_a_block_but_not_for_a_failing_rpc() {
+        use alloy_primitives::B256;
+        use std::time::Duration;
+        let hash = B256::repeat_byte(0xab);
+        let mut block = alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+        block.header.hash = hash;
+        let (window, poll) = (Duration::from_secs(10), Duration::from_millis(500));
+
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&serde_json::Value::Null);
+        asserter.push_success(&block);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let read = hash_at_height(&provider, 7, window, poll).await;
+        assert_eq!(read.unwrap(), hash, "a block that arrives is compared");
+
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_failure_msg("backend unavailable");
+        asserter.push_success(&block);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let started = tokio::time::Instant::now();
+        hash_at_height(&provider, 7, window, poll)
+            .await
+            .expect_err("a failed read ends the check");
+        assert_eq!(started.elapsed(), Duration::ZERO, "without waiting");
+        assert!(!asserter.read_q().is_empty(), "and without reading again");
+
+        let asserter = alloy::providers::mock::Asserter::new();
+        for _ in 0..100 {
+            asserter.push_success(&serde_json::Value::Null);
+        }
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let started = tokio::time::Instant::now();
+        hash_at_height(&provider, 7, window, poll)
+            .await
+            .expect_err("no block arrives");
+        assert!(started.elapsed() >= window, "waited out the window");
     }
 
     #[test]
@@ -1179,7 +1363,11 @@ mod tests {
             read_failures,
             read_failed: false,
         };
-        let traced = Traced::Flat(alloy_primitives::Bytes::new());
+        let traced = Traced::Flat(
+            alloy_primitives::Bytes::new(),
+            gas_killer_common::TraceGas::default(),
+            None,
+        );
 
         let mut first = gate(0);
         assert_eq!(

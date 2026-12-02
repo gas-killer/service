@@ -11,8 +11,8 @@
 
 use alloy::primitives::{Address, Bytes, FixedBytes, U256};
 use alloy::providers::{Provider, ProviderBuilder};
-use gas_killer_common::GasKillerTaskData;
 use gas_killer_common::bindings::gaskillersdk::GasKillerSDK;
+use gas_killer_common::{GasKillerTaskData, TraceGas};
 use scripts::deployment::{TARGET_ADDRESS_KEY, target_address};
 use std::env;
 use std::fs;
@@ -49,27 +49,28 @@ async fn main() -> Result<(), BoxError> {
     let mut mismatches = 0usize;
 
     for (transition_index, selector, storage_updates) in test_vectors() {
+        let task_data = GasKillerTaskData {
+            storage_updates: Bytes::from(storage_updates.clone()),
+            transition_index,
+            target_address,
+            ..traced_inputs(&selector, transition_index, chain_id)
+        };
         let onchain = contract
             .getMessageHash(
                 U256::from(transition_index),
                 FixedBytes::<4>::from(selector),
+                task_data.inputs_hash(trace_gas(transition_index)),
                 Bytes::from(storage_updates.clone()),
             )
             .call()
             .await
             .map_err(|e| format!("getMessageHash call failed: {e}"))?;
 
-        let task_data = GasKillerTaskData {
-            storage_updates: Bytes::from(storage_updates.clone()),
-            transition_index,
-            target_address,
-            call_data: selector.to_vec(),
-            from_address: Address::ZERO,
-            value: U256::ZERO,
-            block_height: 0,
-            chain_id,
-        };
-        let local = FixedBytes::<32>::from(task_data.build_payload_hash(&storage_updates).0);
+        let local = FixedBytes::<32>::from(
+            task_data
+                .build_payload_hash(&storage_updates, trace_gas(transition_index))
+                .0,
+        );
 
         checked += 1;
         if !report(
@@ -88,10 +89,18 @@ async fn main() -> Result<(), BoxError> {
         .into_iter()
         .zip(test_values().into_iter().cycle())
     {
+        let task_data = GasKillerTaskData {
+            storage_updates: Bytes::from(storage_updates.clone()),
+            transition_index,
+            target_address,
+            value,
+            ..traced_inputs(&selector, transition_index, chain_id)
+        };
         let onchain = contract
             .getMessageHashWithValue(
                 U256::from(transition_index),
                 FixedBytes::<4>::from(selector),
+                task_data.inputs_hash(trace_gas(transition_index)),
                 Bytes::from(storage_updates.clone()),
                 value,
             )
@@ -99,17 +108,11 @@ async fn main() -> Result<(), BoxError> {
             .await
             .map_err(|e| format!("getMessageHashWithValue call failed: {e}"))?;
 
-        let task_data = GasKillerTaskData {
-            storage_updates: Bytes::from(storage_updates.clone()),
-            transition_index,
-            target_address,
-            call_data: selector.to_vec(),
-            from_address: Address::ZERO,
-            value,
-            block_height: 0,
-            chain_id,
-        };
-        let local = FixedBytes::<32>::from(task_data.build_payload_hash(&storage_updates).0);
+        let local = FixedBytes::<32>::from(
+            task_data
+                .build_payload_hash(&storage_updates, trace_gas(transition_index))
+                .0,
+        );
 
         checked += 1;
         if !report(
@@ -179,6 +182,35 @@ fn resolve_target_address() -> Result<Address, BoxError> {
         format!("addresses.{TARGET_ADDRESS_KEY} not found in the deployment JSON at {path}")
     })?;
     Ok(addr.parse()?)
+}
+
+/// Deterministic traced inputs (caller, anchor block, calldata) per vector, so every check also
+/// covers the inputs commitment the digest binds since SDK v0.3.0; [`trace_gas`] supplies the
+/// rest of its preimage.
+fn traced_inputs(selector: &[u8; 4], transition_index: u64, chain_id: u64) -> GasKillerTaskData {
+    let mut call_data = selector.to_vec();
+    call_data.extend_from_slice(&U256::from(transition_index).to_be_bytes::<32>());
+    GasKillerTaskData {
+        call_data,
+        from_address: Address::repeat_byte(0xca),
+        block_height: 1_000 + transition_index,
+        block_hash: alloy::primitives::keccak256(transition_index.to_be_bytes()),
+        chain_id,
+        ..Default::default()
+    }
+}
+
+/// Gas limits for vector `transition_index`, varied so the parity covers the inputs commitment's
+/// gas words: a block gas limit only on odd indexes, as an `Unbounded` profile pins one.
+fn trace_gas(transition_index: u64) -> TraceGas {
+    TraceGas {
+        gas_limit: 3_000_000 + transition_index,
+        block_gas_limit: if transition_index % 2 == 1 {
+            1 << 40
+        } else {
+            0
+        },
+    }
 }
 
 /// `(transition_index, function_selector, storage_updates)` vectors spanning the dynamic-bytes
