@@ -751,7 +751,7 @@ async fn assert_routable(
     // The digest the quorum signs is computed off-chain and must match this getter byte for
     // byte; probing it now proves the ABI is the shape the aggregation path assumes.
     if let Some(selector) = exercise_selector {
-        sdk.getMessageHash(count, selector, Bytes::new())
+        sdk.getMessageHash(count, selector, FixedBytes::ZERO, Bytes::new())
             .call()
             .await
             .map_err(|e| format!("getMessageHash() call failed on {target:?}: {e}"))?;

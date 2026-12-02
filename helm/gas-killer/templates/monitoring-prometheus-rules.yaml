@@ -79,7 +79,7 @@ spec:
         - alert: GasKillerSessionTimeoutRateHigh
           expr: |
             sum(increase(gas_killer_height_outcomes_total{ {{- $router }}, outcome=~"timed_out|trace_failed"}[{{ $outcomeWindow }}s]))
-            / sum(increase(gas_killer_height_outcomes_total{ {{- $router }}, outcome!="deferred"}[{{ $outcomeWindow }}s]))
+            / sum(increase(gas_killer_height_outcomes_total{ {{- $router }}, outcome!~"deferred|reorged"}[{{ $outcomeWindow }}s]))
             > 0.1
             and on() sum(increase(gas_killer_height_outcomes_total{ {{- $router }}, outcome=~"timed_out|trace_failed"}[{{ $outcomeWindow }}s])) >= 2
           labels:

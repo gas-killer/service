@@ -86,6 +86,11 @@ const SCHNORR_STAKE_REGISTRY_FILE_ENV: &str = "SCHNORR_STAKE_REGISTRY_FILE";
 /// alone would degrade into an absent field rather than an error, so both use this.
 pub const SCHNORR_STAKE_REGISTRY_KEY: &str = "schnorrStakeRegistry";
 
+/// Key under `addresses` in `avs_deploy.json` for the registry's `GasKillerSlasher`, which the
+/// operator-set setup deploys and wires with `setSlasher`. Informational: the router doesn't read
+/// it, the `slash` script and the slashing authority do.
+pub const GAS_KILLER_SLASHER_KEY: &str = "gasKillerSlasher";
+
 /// How long one resolution attempt may run before it is abandoned and retried. Up to eight
 /// sequential RPC round-trips sit behind it, and this runs during startup, so an unresponsive
 /// provider must not stall the router indefinitely.

@@ -15,30 +15,43 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use crate::ReadOnlyProvider;
 use crate::config::{ChainRole, SpeculativePrebuildConfig};
 use crate::nested::{NestedSpec, TreeTrace, build_tree_trace, nested_expiry};
-use crate::task_data::GasKillerTaskData;
+use crate::task_data::{GasKillerTaskData, TraceGas};
 
 use alloy::rpc::types::TransactionRequest;
 
 /// A task's identity for its expected digest, used to reuse a traced digest across a signing
 /// session's attempts.
 ///
-/// The digest is `sha256(abi.encode(transition_index, chain_id, target_address, selector,
-/// storage_updates[, value]))` (see [`GasKillerTaskData::build_payload_hash`]), and
-/// `storage_updates` is derived by EVMSketch from
-/// `(target_address, call_data, from_address, value, block_height)` on that chain. `transition_index`
+/// The digest is `sha256(abi.encode(VERSION, transition_index, chain_id, target_address,
+/// selector, inputs_hash, storage_updates[, value]))` (see
+/// [`GasKillerTaskData::build_payload_hash`]). `storage_updates` and the trace's gas limits are
+/// derived by EVMSketch from `(target_address, call_data, from_address, value, block_height)` on
+/// that chain, and `inputs_hash` commits to the anchor's `block_hash` besides, so a reorg at the
+/// same height is a different task. `transition_index`
 /// is a *per-contract* counter, so keying on `(transition_index, block_height)` alone
 /// would collide two tasks for *different* contracts that share the same index and
 /// block — returning the wrong contract's digest. The key covers every field the
 /// digest depends on, including the nested expiry, which a tree's root signs.
 ///
 /// Calldata is held by its keccak256 so a key costs a fixed ~150 B rather than up to 128 KB.
-pub type DigestKey = (u64, u64, u64, Address, Address, U256, B256, Option<u64>);
+pub type DigestKey = (
+    u64,
+    u64,
+    u64,
+    B256,
+    Address,
+    Address,
+    U256,
+    B256,
+    Option<u64>,
+);
 
 pub fn digest_key(task: &GasKillerTaskData, nested: Option<&NestedSpec>) -> DigestKey {
     (
         task.chain_id,
         task.transition_index,
         task.block_height,
+        task.block_hash,
         task.target_address,
         task.from_address,
         task.value,
@@ -48,7 +61,7 @@ pub fn digest_key(task: &GasKillerTaskData, nested: Option<&NestedSpec>) -> Dige
 }
 
 use gas_analyzer::{
-    EncodePhaseTimings, EvmSketchExecutorCache, Extraction,
+    EncodePhaseTimings, EvmSketchExecutorCache, Extraction, TracedInputs,
     call_to_encoded_state_updates_with_evmsketch_profiled, call_to_frame_tree_with_evmsketch,
 };
 
@@ -97,7 +110,9 @@ impl ValidationErrorClass {
     /// recur skip the retries.
     pub fn of(error: &anyhow::Error) -> Self {
         if error.chain().any(|cause| {
-            cause.is::<DeterministicFailure>() || cause.is::<gas_analyzer::EvmFailure>()
+            cause.is::<DeterministicFailure>()
+                || cause.is::<AppliesNothing>()
+                || cause.is::<gas_analyzer::EvmFailure>()
         }) {
             Self::Deterministic
         } else {
@@ -130,6 +145,93 @@ impl std::error::Error for DeterministicFailure {}
 impl DeterministicFailure {
     pub fn new(reason: impl Into<String>) -> Self {
         Self(reason.into())
+    }
+}
+
+/// The call, traced at its anchor, changes no state: there is no program an honest quorum could
+/// sign for it. Deterministic, like [`gas_analyzer::EvmFailure`] (a call the EVM failed), and
+/// like it, typed so a slashing check can tell "an honest trace has nothing to sign" apart from
+/// a trace that could not run.
+#[derive(Debug)]
+pub struct AppliesNothing(String);
+
+impl std::fmt::Display for AppliesNothing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AppliesNothing {}
+
+/// Whether `error` says an honest trace of the call has no program to sign: the EVM failed it
+/// ([`gas_analyzer::EvmFailure`]) or it changes nothing ([`AppliesNothing`]).
+pub fn has_nothing_to_sign(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<AppliesNothing>() || cause.is::<gas_analyzer::EvmFailure>())
+}
+
+/// A flat trace of a task: its program, the gas limits it ran under, and the hash its anchor
+/// block had on the endpoint it ran on. Off the chain RPC that hash isn't checked against the
+/// task's during a round (a fork's never matches), so the router records it for a later slashing
+/// check, which can judge the round only if the trace ran at the signed anchor.
+#[derive(Debug, Clone)]
+pub struct FlatTrace {
+    pub program: Vec<u8>,
+    pub gas: TraceGas,
+    pub anchor_hash: B256,
+}
+
+/// Context on a [`has_nothing_to_sign`] failure, attached once the trace that found nothing to
+/// sign is checked against the task ([`GasKillerTaskData::trace_gas`]): it ran on the task's
+/// call, at its anchor block, under these gas limits. With `same_endpoint` the anchor's hash was
+/// checked too.
+///
+/// A slashing check convicts on a failure only with this context, and only when the gas is the
+/// round's: an endpoint that reorged or switched backends between the anchor check and the trace
+/// would otherwise report a revert from some other state.
+#[derive(Debug, Clone, Copy)]
+pub struct NothingToSignUnder(pub TraceGas);
+
+impl std::fmt::Display for NothingToSignUnder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "traced on the task's call at its anchor under gas limit {} (block gas limit {})",
+            self.0.gas_limit, self.0.block_gas_limit
+        )
+    }
+}
+
+/// The gas limits a [`has_nothing_to_sign`] failure was observed under, when its trace was
+/// checked to be of the task at its anchor ([`NothingToSignUnder`]).
+pub fn nothing_to_sign_under(error: &anyhow::Error) -> Option<TraceGas> {
+    if !has_nothing_to_sign(error) {
+        return None;
+    }
+    error
+        .downcast_ref::<NothingToSignUnder>()
+        .map(|under| under.0)
+}
+
+/// Checks a failed trace of `task` against it before the failure is believed. A call the EVM
+/// failed is only the task's own failure if gas-analyzer traced it on the task's call at its
+/// anchor ([`gas_analyzer::failed_trace_inputs`]): then it gains [`NothingToSignUnder`]. A trace
+/// of anything else answers with the mismatch instead, which is retryable when the anchor's hash
+/// moved. Any other error is returned as is.
+fn checked_failure(
+    task: &GasKillerTaskData,
+    error: anyhow::Error,
+    same_endpoint: bool,
+) -> anyhow::Error {
+    let Some(inputs) = gas_analyzer::failed_trace_inputs(&error) else {
+        return error;
+    };
+    match task.trace_gas(inputs, same_endpoint) {
+        Ok(gas) => error.context(NothingToSignUnder(gas)),
+        Err(mismatch) => mismatch.context(format!(
+            "a trace that failed in the EVM wasn't of this task at its anchor ({error:#})"
+        )),
     }
 }
 
@@ -423,11 +525,11 @@ fn ensure_program_applies_something(
     block_height: u64,
 ) -> Result<()> {
     if update_count == 0 {
-        return Err(deterministic(format!(
+        return Err(anyhow::Error::new(AppliesNothing(format!(
             "analysis produced no state updates: the call to {contract_address} at block \
              {block_height} changes nothing, so its payload would spend gas to apply nothing \
              while still advancing the target's transition count"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -447,12 +549,37 @@ pub struct AnalysisPhases {
     pub timings: EncodePhaseTimings,
 }
 
+/// What re-executing a signed round produced ([`GasKillerValidator::retrace`]).
+#[derive(Debug, Clone)]
+pub struct Retrace {
+    /// The digest an honest trace signs: a tree's root when it split, else the flat digest.
+    pub digest: Digest,
+    /// The gas limits the re-execution ran under.
+    pub gas: TraceGas,
+    /// How many frames the call split into, when it did.
+    pub split: Option<usize>,
+}
+
+/// The request tracing `task`'s call, pinned to `gas_limit` when given.
+fn task_request(task: &GasKillerTaskData, gas_limit: Option<u64>) -> TransactionRequest {
+    let request = TransactionRequest::default()
+        .from(task.from_address)
+        .to(task.target_address)
+        .value(task.value)
+        .input(alloy::primitives::Bytes::copy_from_slice(&task.call_data).into());
+    match gas_limit {
+        Some(gas) => request.gas_limit(gas),
+        None => request,
+    }
+}
+
 /// Result of gas analysis containing storage updates and gas information
 #[derive(Debug, Clone)]
 pub struct AnalysisResult {
-    /// The storage updates extracted from the transaction. Never a program that applies
-    /// nothing: such an analysis is refused rather than returned.
+    /// The storage updates extracted from the transaction.
     pub storage_updates: Vec<u8>,
+    /// How many operations the program carries; zero means the call changes nothing.
+    pub update_count: usize,
     /// The gas estimate from gas-analyzer
     #[allow(dead_code)]
     pub gas_estimate: u64,
@@ -460,6 +587,8 @@ pub struct AnalysisResult {
     pub block_height: u64,
     /// What the run cost, by phase.
     pub phases: AnalysisPhases,
+    /// What the call was traced with, which the signed digest commits to.
+    pub inputs: TracedInputs,
 }
 
 /// Extra executor-cache slots per chain beyond the staleness window.
@@ -806,6 +935,62 @@ impl GasKillerValidator {
         Ok(provider.get_block_number().await?)
     }
 
+    /// The read-only chain RPC provider for `chain_id`.
+    pub fn chain_provider(&self, chain_id: ChainRole) -> Option<&ReadOnlyProvider> {
+        self.providers.get(&chain_id)
+    }
+
+    /// The hash of block `number` on `chain_id`'s chain RPC: the anchor a task's
+    /// [`GasKillerTaskData::inputs_hash`] commits to.
+    pub async fn block_hash(&self, chain_id: ChainRole, number: u64) -> Result<B256> {
+        let provider = self
+            .providers
+            .get(&chain_id)
+            .ok_or_else(|| anyhow::anyhow!("No provider for chain {}", chain_id))?;
+        let block = provider
+            .get_block_by_number(number.into())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("block {number} not found on chain {chain_id}"))?;
+        Ok(block.header.hash)
+    }
+
+    /// Fails unless the task's signed anchor is the block this node sees at its height.
+    ///
+    /// The digest commits to `block_hash`, so signing a task anchored to a block this node never
+    /// traced against would vouch for state it did not see. A mismatch is a reorg (or a router on
+    /// another fork); the node declines rather than sign, retrying while the round allows.
+    pub async fn check_anchor(&self, task: &GasKillerTaskData) -> Result<()> {
+        if task.block_hash == B256::ZERO {
+            return Err(deterministic("task has no anchor block hash"));
+        }
+        let chain = self.detect_chain_for_address(task.target_address).await?;
+        let seen = self.block_hash(chain, task.block_height).await?;
+        if seen != task.block_hash {
+            // Not deterministic: one side may be on a block about to be orphaned, and the two
+            // usually converge within seconds. A retry re-reads; a node on a lasting fork declines
+            // once the round's deadline passes.
+            anyhow::bail!(
+                "anchor mismatch at block {}: task names {}, this node sees {seen}",
+                task.block_height,
+                task.block_hash
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `chain` simulates on its chain RPC itself, so a trace's anchor hash is comparable
+    /// with the one [`Self::block_hash`] reads. The URLs are compared normalized, so a trailing
+    /// slash, host case or explicit default port can't switch the reorg check off.
+    pub fn sim_is_chain_rpc(&self, chain: ChainRole) -> bool {
+        match (
+            self.sim_rpc_url_for_chain(chain),
+            self.chain_rpc_urls.get(&chain),
+        ) {
+            (Some(sim), Some(rpc)) => normalized_url(sim) == normalized_url(rpc),
+            _ => false,
+        }
+    }
+
     /// Waits up to `timeout` for the simulation endpoint of `chain_id` to import `block`.
     ///
     /// A trace at a block the endpoint lacks fails outright ("header not found"), and a separate
@@ -827,7 +1012,31 @@ impl GasKillerValidator {
             return Ok(());
         }
         let provider = alloy_provider::ProviderBuilder::new().connect_http(sim_url.parse()?);
-        wait_for_block(&provider, block, timeout, SIM_BLOCK_POLL).await
+        wait_for_block(
+            &provider,
+            "simulation endpoint",
+            block,
+            timeout,
+            SIM_BLOCK_POLL,
+        )
+        .await
+    }
+
+    /// The hash of block `number` on `chain_id`'s chain RPC, retrying for up to `timeout` while
+    /// the read fails or the block is missing. A client may anchor a task at a block a faster node
+    /// already has, and behind a load balancer one backend can report a head another hasn't
+    /// imported yet, so a few seconds of lag or one failed read says nothing lasting.
+    pub async fn anchor_block_hash(
+        &self,
+        chain_id: ChainRole,
+        number: u64,
+        timeout: Duration,
+    ) -> Result<B256> {
+        let provider = self
+            .providers
+            .get(&chain_id)
+            .ok_or_else(|| anyhow::anyhow!("No provider for chain {}", chain_id))?;
+        block_hash_within(provider, number, timeout, SIM_BLOCK_POLL).await
     }
 
     /// Fetches the current `stateTransitionCount()` from the contract.
@@ -879,7 +1088,20 @@ impl GasKillerValidator {
             .to(contract_address)
             .value(tx_value)
             .input(alloy::primitives::Bytes::copy_from_slice(call_data).into());
+        let analysis = self
+            .analyze_request(rpc_url, tx_request, block_height)
+            .await?;
+        ensure_program_applies_something(analysis.update_count, contract_address, block_height)?;
+        Ok(analysis)
+    }
 
+    /// [`Self::analyze_transaction`] for a built request, which may pin its gas.
+    async fn analyze_request(
+        &self,
+        rpc_url: &str,
+        tx_request: TransactionRequest,
+        block_height: u64,
+    ) -> Result<AnalysisResult> {
         // Call gas-analyzer to get storage updates and gas estimate using EvmSketch.
         // The executor cache eliminates the build cost on repeated requests at the
         // same block height.
@@ -908,11 +1130,6 @@ impl GasKillerValidator {
             metrics.observe_analysis(&phases);
         }
 
-        // Every path that produces a signable diff — the router's task creation and each node's
-        // independent recomputation — comes through here, so refusing an empty program once keeps
-        // a no-op out of the round without the two sides being able to disagree about it.
-        ensure_program_applies_something(analysis.update_count, contract_address, block_height)?;
-
         debug!(
             "Analysis complete: storage_updates_len={}, update_count={}, gas_estimate={}, block_height={}",
             analysis.storage_updates.len(),
@@ -923,9 +1140,11 @@ impl GasKillerValidator {
 
         Ok(AnalysisResult {
             storage_updates: analysis.storage_updates.to_vec(),
+            update_count: analysis.update_count,
             gas_estimate: analysis.gas_estimate,
             block_height,
             phases,
+            inputs: analysis.inputs,
         })
     }
 
@@ -1028,10 +1247,25 @@ impl GasKillerValidator {
         head.checked_sub(confirmation_depth).filter(|&b| b > 0)
     }
 
-    /// Computes storage updates by running local analysis.
-    /// Automatically detects which chain the target address is on.
+    /// Computes storage updates by running local analysis, with the gas limits the trace ran
+    /// under ([`GasKillerTaskData::trace_gas`], which also checks the trace ran on this task's
+    /// call and anchor). Automatically detects which chain the target address is on.
     /// Uses the block_height from task_data to ensure deterministic results matching the router.
-    async fn compute_storage_updates(&self, task_data: &GasKillerTaskData) -> Result<Vec<u8>> {
+    pub async fn compute_storage_updates(
+        &self,
+        task_data: &GasKillerTaskData,
+    ) -> Result<(Vec<u8>, TraceGas)> {
+        let trace = self.flat_trace(task_data, false).await?;
+        Ok((trace.program, trace.gas))
+    }
+
+    /// [`Self::compute_storage_updates`], requiring the trace's anchor hash to be the task's even
+    /// on a separate simulation endpoint when `strict_anchor`.
+    async fn flat_trace(
+        &self,
+        task_data: &GasKillerTaskData,
+        strict_anchor: bool,
+    ) -> Result<FlatTrace> {
         if task_data.block_height == 0 {
             return Err(deterministic("block_height is required for validation"));
         }
@@ -1052,17 +1286,43 @@ impl GasKillerValidator {
             "Computing storage updates for detected chain"
         );
 
+        let same_endpoint = strict_anchor || self.sim_is_chain_rpc(chain_id);
+        self.flat_trace_at(rpc_url, task_data, None, same_endpoint)
+            .await
+    }
+
+    /// Traces `task` flat on `rpc_url`, under `gas_limit` when given, returning its program and
+    /// the gas limits it ran under. `same_endpoint` says `rpc_url` is the chain RPC the task's
+    /// anchor hash was read from ([`GasKillerTaskData::trace_gas`]).
+    ///
+    /// Every path that produces a signable flat program (the router's trace and each node's
+    /// independent recomputation) comes through here. A trace is checked to be of the task at
+    /// its anchor before anything it found counts: before an empty program is refused
+    /// ([`AppliesNothing`]), and before a call the EVM failed is believed ([`checked_failure`]).
+    /// So a reorged anchor stays a retryable mismatch on both sides, rather than a refusal.
+    pub async fn flat_trace_at(
+        &self,
+        rpc_url: &str,
+        task: &GasKillerTaskData,
+        gas_limit: Option<u64>,
+        same_endpoint: bool,
+    ) -> Result<FlatTrace> {
         let result = self
-            .analyze_transaction(
-                rpc_url,
-                task_data.target_address,
-                &task_data.call_data,
-                Some(task_data.from_address),
-                Some(task_data.value),
-                task_data.block_height,
-            )
-            .await?;
-        Ok(result.storage_updates)
+            .analyze_request(rpc_url, task_request(task, gas_limit), task.block_height)
+            .await
+            .map_err(|e| checked_failure(task, e, same_endpoint))?;
+        let gas = task.trace_gas(&result.inputs, same_endpoint)?;
+        ensure_program_applies_something(
+            result.update_count,
+            task.target_address,
+            task.block_height,
+        )
+        .map_err(|e| e.context(NothingToSignUnder(gas)))?;
+        Ok(FlatTrace {
+            program: result.storage_updates,
+            gas,
+            anchor_hash: result.inputs.anchor_block_hash,
+        })
     }
 
     /// Traces `task` as a nested tree under `spec`: the frames, the contracts it pins, and the
@@ -1073,6 +1333,17 @@ impl GasKillerValidator {
         task: &GasKillerTaskData,
         spec: &NestedSpec,
     ) -> Result<TreeTrace> {
+        self.tree_trace(task, spec, false).await
+    }
+
+    /// [`Self::trace_tree`], requiring the trace's anchor hash to be the task's even on a separate
+    /// simulation endpoint when `strict_anchor`.
+    async fn tree_trace(
+        &self,
+        task: &GasKillerTaskData,
+        spec: &NestedSpec,
+        strict_anchor: bool,
+    ) -> Result<TreeTrace> {
         if task.block_height == 0 {
             return Err(deterministic("block_height is required for validation"));
         }
@@ -1080,24 +1351,20 @@ impl GasKillerValidator {
         let rpc_url = self
             .sim_rpc_url_for_chain(chain)
             .ok_or_else(|| anyhow::anyhow!("No RPC URL configured for chain: {}", chain))?;
-        let tx_request = TransactionRequest::default()
-            .from(task.from_address)
-            .to(task.target_address)
-            .value(task.value)
-            .input(alloy::primitives::Bytes::copy_from_slice(&task.call_data).into());
 
+        let same_endpoint = strict_anchor || self.sim_is_chain_rpc(chain);
         let started = Instant::now();
         let tree = call_to_frame_tree_with_evmsketch(
             &self.executor_cache,
             rpc_url,
-            tx_request,
+            task_request(task, None),
             task.block_height,
             self.state_encoding,
             self.sim_profile,
-            &gas_analyzer::nested::NESTING_COST_MODEL_V1,
+            &crate::config::NESTING_COST_MODEL,
         )
         .await
-        .map_err(gas_analysis_failed)?;
+        .map_err(|e| checked_failure(task, gas_analysis_failed(e), same_endpoint))?;
         if let Some(metrics) = &self.validator_metrics {
             metrics
                 .evmsketch_duration_seconds
@@ -1109,9 +1376,67 @@ impl GasKillerValidator {
             });
         }
 
+        // The trace must be of this task, at its anchor, before what it found means anything.
+        let gas = task.trace_gas(&tree.inputs, same_endpoint)?;
         let update_count: usize = tree.frames.iter().map(|f| f.updates.len()).sum();
-        ensure_program_applies_something(update_count, task.target_address, task.block_height)?;
-        build_tree_trace(task, tree.frames, tree.counter_moves, spec)
+        ensure_program_applies_something(update_count, task.target_address, task.block_height)
+            .map_err(|e| e.context(NothingToSignUnder(gas)))?;
+        let mut traced = build_tree_trace(task, tree.frames, tree.counter_moves, gas, spec)?;
+        traced.anchor_hash = Some(tree.inputs.anchor_block_hash);
+        Ok(traced)
+    }
+
+    /// Re-executes a signed round for a slashing check: traced exactly as the round was (as a
+    /// tree under `nested`'s expiry when it was traced as one), under the gas limits an honest
+    /// party resolves (a task carries none, so a round's are the profile's at the anchor), and
+    /// only at the signed anchor block itself, whatever endpoint it runs on. A trace whose anchor
+    /// hash differs fails retryably. The caller compares [`Retrace::gas`] with the round's: a
+    /// round signed under other limits was not traced as an honest party traces it.
+    ///
+    /// A failure carrying [`gas_analyzer::EvmFailure`] or [`AppliesNothing`] means the call
+    /// reverts or changes nothing; [`nothing_to_sign_under`] reads the gas limits it did so
+    /// under, and is set only when that trace ran on the signed call at the signed anchor hash.
+    pub async fn retrace(
+        &self,
+        task: &GasKillerTaskData,
+        nested: Option<&NestedSpec>,
+    ) -> Result<Retrace> {
+        match nested {
+            Some(spec) => {
+                let tree = self.tree_trace(task, spec, true).await?;
+                Ok(Retrace {
+                    digest: tree.digest,
+                    gas: tree.gas,
+                    split: tree.is_nested().then_some(tree.frames.len()),
+                })
+            }
+            None => {
+                let trace = self.flat_trace(task, true).await?;
+                Ok(Retrace {
+                    digest: task.build_payload_hash(&trace.program, trace.gas),
+                    gas: trace.gas,
+                    split: None,
+                })
+            }
+        }
+    }
+
+    /// The hash of block `number` on `chain`'s simulation endpoint, where re-executions run.
+    pub async fn sim_block_hash(&self, chain: ChainRole, number: u64) -> Result<B256> {
+        if self.sim_is_chain_rpc(chain) {
+            return self.block_hash(chain, number).await;
+        }
+        let url = self
+            .sim_rpc_url_for_chain(chain)
+            .ok_or_else(|| anyhow::anyhow!("No RPC URL configured for chain: {}", chain))?;
+        let provider = alloy_provider::ProviderBuilder::new().connect_http(url.parse()?);
+        let block = provider
+            .get_block_by_number(number.into())
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("block {number} not found on chain {chain}'s simulation endpoint")
+            })?;
+        Ok(block.header.hash)
     }
 
     /// Validates a task and returns the digest a correct node is expected to sign for it.
@@ -1136,11 +1461,12 @@ impl GasKillerValidator {
         task: &GasKillerTaskData,
         nested: Option<&NestedSpec>,
     ) -> Result<Digest> {
+        self.check_anchor(task).await?;
         Ok(match nested {
             Some(spec) => self.trace_tree(task, spec).await?.digest,
             None => {
-                let storage_updates = self.compute_storage_updates(task).await?;
-                task.build_payload_hash(&storage_updates)
+                let (storage_updates, gas) = self.compute_storage_updates(task).await?;
+                task.build_payload_hash(&storage_updates, gas)
             }
         })
     }
@@ -1151,6 +1477,13 @@ impl GasKillerValidator {
     }
 }
 
+/// `url` as [`url::Url`] serializes it (lowercase scheme and host, default port dropped), without
+/// a trailing slash; `url` itself when it doesn't parse.
+fn normalized_url(url: &str) -> String {
+    let normalized = url::Url::parse(url).map_or_else(|_| url.to_owned(), |u| u.to_string());
+    normalized.trim_end_matches('/').to_owned()
+}
+
 /// How often [`GasKillerValidator::wait_for_sim_block`] re-reads the simulation endpoint's head.
 const SIM_BLOCK_POLL: Duration = Duration::from_millis(500);
 
@@ -1158,6 +1491,7 @@ const SIM_BLOCK_POLL: Duration = Duration::from_millis(500);
 /// is retried like a lagging head, since either can clear within the wait.
 async fn wait_for_block(
     provider: &impl Provider,
+    endpoint: &str,
     block: u64,
     timeout: Duration,
     poll: Duration,
@@ -1173,15 +1507,47 @@ async fn wait_for_block(
         if tokio::time::Instant::now() >= deadline {
             return Err(match head {
                 Ok(head) => anyhow::anyhow!(
-                    "the simulation endpoint is at block {head}, {} behind block {block} the task \
-                     is traced at",
+                    "the {endpoint} is at block {head}, {} behind block {block} the task is \
+                     traced at",
                     block - head
                 ),
-                Err(e) => anyhow::anyhow!("cannot read the simulation endpoint's head: {e}"),
+                Err(e) => anyhow::anyhow!("cannot read the {endpoint}'s head: {e}"),
             });
         }
         tokio::time::sleep(poll).await;
     }
+}
+
+/// Reads block `number`'s hash, polling every `poll` for up to `timeout` while the read fails or
+/// the block is missing.
+async fn block_hash_within(
+    provider: &impl Provider,
+    number: u64,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<B256> {
+    // The deadline bounds each read too: an RPC that holds a request open without answering
+    // must not hold the caller past it.
+    let mut failure = None;
+    let read = async {
+        loop {
+            match provider.get_block_by_number(number.into()).await {
+                Ok(Some(block)) => return block.header.hash,
+                Ok(None) => failure = Some(anyhow::anyhow!("block {number} not found")),
+                Err(e) => failure = Some(anyhow::anyhow!("reading block {number}: {e}")),
+            }
+            tokio::time::sleep(poll).await;
+        }
+    };
+    let outcome = tokio::time::timeout(timeout, read).await;
+    outcome.map_err(|_| {
+        failure
+            .unwrap_or_else(|| anyhow::anyhow!("reading block {number} got no answer"))
+            .context(format!(
+                "no hash for block {number} within {}s",
+                timeout.as_secs()
+            ))
+    })
 }
 
 #[cfg(test)]
@@ -1189,6 +1555,66 @@ mod tests {
     use super::*;
     use alloy::primitives::{Address, U256};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+    /// A failed read and a missing block are retried until the block's hash arrives; a block
+    /// that never arrives fails at the deadline.
+    #[tokio::test]
+    async fn an_anchor_hash_read_retries_until_the_block_arrives() {
+        let hash = B256::repeat_byte(0xab);
+        let mut block = alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+        block.header.hash = hash;
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("backend unavailable");
+        asserter.push_success(&serde_json::Value::Null);
+        asserter.push_success(&block);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let read = block_hash_within(&provider, 7, Duration::from_secs(5), Duration::ZERO).await;
+        assert_eq!(read.unwrap(), hash);
+
+        let asserter = Asserter::new();
+        for _ in 0..1000 {
+            asserter.push_success(&serde_json::Value::Null);
+        }
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let error = block_hash_within(
+            &provider,
+            7,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("the block never arrives");
+        assert!(
+            error.to_string().contains("no hash for block 7"),
+            "{error:#}"
+        );
+    }
+
+    /// A read the RPC never answers is cut off at the deadline rather than holding the caller.
+    #[tokio::test]
+    async fn an_anchor_hash_read_the_rpc_never_answers_ends_at_the_deadline() {
+        // Accepts connections (the backlog does) and never replies.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+        let started = std::time::Instant::now();
+        let error = block_hash_within(
+            &provider,
+            7,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("nothing answers");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cut off at the deadline"
+        );
+        assert!(
+            error.to_string().contains("no hash for block 7"),
+            "{error:#}"
+        );
+    }
 
     fn heads(blocks: &[u64]) -> impl Provider {
         let asserter = Asserter::new();
@@ -1201,9 +1627,15 @@ mod tests {
     #[tokio::test]
     async fn a_lagging_sim_endpoint_is_waited_for_until_it_imports_the_block() {
         let provider = heads(&[98, 99, 100]);
-        wait_for_block(&provider, 100, Duration::from_secs(5), Duration::ZERO)
-            .await
-            .unwrap();
+        wait_for_block(
+            &provider,
+            "simulation endpoint",
+            100,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1211,6 +1643,7 @@ mod tests {
         let provider = heads(&[97, 97, 97, 97, 97, 97, 97, 97, 97, 97]);
         let error = wait_for_block(
             &provider,
+            "simulation endpoint",
             100,
             Duration::from_millis(20),
             Duration::from_millis(5),
@@ -1241,6 +1674,7 @@ mod tests {
             from_address: Address::from([2u8; 20]),
             value: U256::from(1000),
             block_height: 12345,
+            block_hash: Default::default(),
             chain_id: 1u64,
         }
     }
@@ -1278,6 +1712,32 @@ mod tests {
         let task = create_test_task_data();
         let mut other = task.clone();
         other.chain_id = task.chain_id + 1;
+        assert_ne!(digest_key(&task, None), digest_key(&other, None));
+    }
+
+    #[test]
+    fn urls_compare_normalized() {
+        assert_eq!(
+            normalized_url("http://Node:80/"),
+            normalized_url("http://node")
+        );
+        assert_eq!(
+            normalized_url("http://node:8545/rpc/"),
+            normalized_url("http://node:8545/rpc")
+        );
+        assert_ne!(
+            normalized_url("http://node:8545"),
+            normalized_url("http://node:8546")
+        );
+    }
+
+    /// The digest commits to the anchor's hash, so a task re-resolved after a reorg at the same
+    /// height must be traced again rather than served the orphaned anchor's digest.
+    #[test]
+    fn digest_key_distinguishes_anchor_hashes() {
+        let task = create_test_task_data();
+        let mut other = task.clone();
+        other.block_hash = B256::repeat_byte(0xee);
         assert_ne!(digest_key(&task, None), digest_key(&other, None));
     }
 
@@ -1363,25 +1823,193 @@ mod tests {
         };
         assert_ne!(digest_key(&funded, None), digest_key(&unfunded, None));
         assert_ne!(
-            funded.build_payload_hash(&storage_updates),
-            unfunded.build_payload_hash(&storage_updates)
+            funded.build_payload_hash(&storage_updates, TraceGas::default()),
+            unfunded.build_payload_hash(&storage_updates, TraceGas::default())
         );
     }
 
+    /// A local anvil, killed when dropped.
+    struct LocalAnvil {
+        child: std::process::Child,
+        url: String,
+    }
+
+    impl Drop for LocalAnvil {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    const SEPOLIA: u64 = 11_155_111;
+
+    /// Spawns anvil as Sepolia, whose fork schedule gas-analyzer knows, and waits for it.
+    async fn spawn_anvil() -> LocalAnvil {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let child = std::process::Command::new("anvil")
+            .args([
+                "--port",
+                &port.to_string(),
+                "--chain-id",
+                &SEPOLIA.to_string(),
+            ])
+            // As gas-analyzer's own anvil tests run it.
+            .args(["--hardfork", "osaka", "--silent"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("anvil on PATH");
+        let anvil = LocalAnvil {
+            child,
+            url: format!("http://127.0.0.1:{port}"),
+        };
+        let provider = ProviderBuilder::new().connect_http(anvil.url.parse().unwrap());
+        for _ in 0..100 {
+            if provider.get_block_number().await.is_ok() {
+                return anvil;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("anvil did not start");
+    }
+
+    /// Full validation against a local chain: the anchor check, the trace and the digest.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires RPC - run with: cargo test -- --ignored"]
+    #[ignore = "spawns a local anvil; requires foundry on PATH"]
     async fn test_full_validation_with_rpc() {
-        // Integration test: full validation including storage update computation
-        // This test is ignored by default as it requires RPC access and Anvil
-        let validator = GasKillerValidator::with_rpc_url("https://ethereum-sepolia.publicnode.com");
-        let task_data = create_test_task_data();
+        let anvil = spawn_anvil().await;
+        let provider = ProviderBuilder::new().connect_http(anvil.url.parse().unwrap());
+        let target = Address::from([0x11; 20]);
+        // SSTORE(0, 1), then STOP.
+        let code = alloy::primitives::Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+        provider
+            .raw_request::<_, ()>("anvil_setCode".into(), (target, code))
+            .await
+            .expect("anvil_setCode");
+        provider
+            .raw_request::<_, serde_json::Value>("evm_mine".into(), ())
+            .await
+            .expect("evm_mine");
+        let height = provider.get_block_number().await.unwrap();
+        let anchor = provider
+            .get_block_by_number(height.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .header
+            .hash;
+        let task = GasKillerTaskData {
+            target_address: target,
+            value: U256::ZERO,
+            block_height: height,
+            block_hash: anchor,
+            chain_id: SEPOLIA,
+            ..create_test_task_data()
+        };
+        let validator = GasKillerValidator::with_rpc_url(anvil.url.clone());
 
-        let result = validator.expected_digest_for_task(&task_data).await;
+        let digest = validator
+            .expected_digest_for_task(&task)
+            .await
+            .expect("a call that writes has a digest");
+        assert_ne!(digest, Digest::from([0u8; 32]));
 
-        // With proper RPC/Anvil setup, this should succeed
-        let hash = result.expect("Full validation should succeed with RPC access");
-        let zero_hash = Digest::from([0u8; 32]);
-        assert_ne!(hash, zero_hash, "Hash should not be all zeros");
+        let reorged = GasKillerTaskData {
+            block_hash: B256::repeat_byte(0xee),
+            ..task
+        };
+        let error = validator
+            .expected_digest_for_task(&reorged)
+            .await
+            .expect_err("the node sees another block at the anchor height");
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Infra
+        );
+    }
+
+    /// A call the EVM fails counts as the task's own only once its trace is checked against the
+    /// task: then it carries the gas it failed under, and a trace at another anchor hash is a
+    /// retryable mismatch rather than a failure to sign.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "spawns a local anvil; requires foundry on PATH"]
+    async fn a_failed_call_is_the_tasks_only_at_its_anchor() {
+        let anvil = spawn_anvil().await;
+        let provider = ProviderBuilder::new().connect_http(anvil.url.parse().unwrap());
+        let target = Address::from([0x10; 20]);
+        // SSTORE(0, 1), then REVERT: a write the EVM rolls back.
+        let code = alloy::primitives::Bytes::from_static(&[
+            0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
+        ]);
+        provider
+            .raw_request::<_, ()>("anvil_setCode".into(), (target, code))
+            .await
+            .expect("anvil_setCode");
+        provider
+            .raw_request::<_, serde_json::Value>("evm_mine".into(), ())
+            .await
+            .expect("evm_mine");
+        let height = provider.get_block_number().await.unwrap();
+        let anchor = provider
+            .get_block_by_number(height.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .header
+            .hash;
+        let task = GasKillerTaskData {
+            target_address: target,
+            call_data: vec![0xde, 0xad, 0xbe, 0xef],
+            value: U256::ZERO,
+            block_height: height,
+            block_hash: anchor,
+            chain_id: SEPOLIA,
+            ..create_test_task_data()
+        };
+        let validator = GasKillerValidator::with_rpc_url(anvil.url.clone());
+
+        let error = validator
+            .flat_trace_at(&anvil.url, &task, Some(1_000_000), true)
+            .await
+            .expect_err("the call reverts");
+        assert!(has_nothing_to_sign(&error), "{error:#}");
+        assert_eq!(
+            nothing_to_sign_under(&error),
+            Some(TraceGas {
+                gas_limit: 1_000_000,
+                block_gas_limit: 0
+            }),
+            "{error:#}"
+        );
+
+        let elsewhere = GasKillerTaskData {
+            block_hash: B256::repeat_byte(0xee),
+            ..task.clone()
+        };
+        let error = validator
+            .flat_trace_at(&anvil.url, &elsewhere, Some(1_000_000), true)
+            .await
+            .expect_err("the trace's anchor isn't the task's");
+        assert!(!has_nothing_to_sign(&error), "{error:#}");
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Infra
+        );
+        assert!(crate::anchor_moved(&error), "{error:#}");
+
+        let error = validator
+            .tree_trace(
+                &elsewhere,
+                &NestedSpec {
+                    expiry_block: height + 10,
+                },
+                true,
+            )
+            .await
+            .expect_err("the trace's anchor isn't the task's");
+        assert!(!has_nothing_to_sign(&error), "{error:#}");
     }
 
     #[test]
@@ -1440,8 +2068,8 @@ mod tests {
         let task_data = create_test_task_data();
         let storage_updates = vec![0x01, 0x02, 0x03, 0x04];
 
-        let hash1 = task_data.build_payload_hash(&storage_updates);
-        let hash2 = task_data.build_payload_hash(&storage_updates);
+        let hash1 = task_data.build_payload_hash(&storage_updates, TraceGas::default());
+        let hash2 = task_data.build_payload_hash(&storage_updates, TraceGas::default());
 
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, Digest::from([0u8; 32]));
@@ -1451,8 +2079,8 @@ mod tests {
     fn test_build_payload_hash_different_inputs() {
         let task_data = create_test_task_data();
 
-        let hash1 = task_data.build_payload_hash(&[0x01, 0x02]);
-        let hash2 = task_data.build_payload_hash(&[0x03, 0x04]);
+        let hash1 = task_data.build_payload_hash(&[0x01, 0x02], TraceGas::default());
+        let hash2 = task_data.build_payload_hash(&[0x03, 0x04], TraceGas::default());
 
         assert_ne!(hash1, hash2);
     }

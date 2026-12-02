@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use serde::{Deserialize, Serialize};
 
+use crate::task_data::TraceGas;
+
 /// A ready-to-sign transaction request returned by `GET /tasks/{id}` once a task is ready.
 ///
 /// The caller signs and submits it as-is. `to` and `value` are server-controlled rather than
@@ -77,6 +79,10 @@ pub struct TaskBundle {
     pub target_address: Address,
     /// Selector of the target function being optimized.
     pub target_function: FixedBytes<4>,
+    /// The task's inputs commitment (`TransitionDigest.inputsHash`), signed inside `msg_hash`.
+    /// Zero in bundles stored before SDK v0.3.0.
+    #[serde(default)]
+    pub inputs_hash: B256,
     /// EVMSketch storage updates to apply.
     pub storage_updates: Bytes,
     /// Numeric EVM chain id.
@@ -98,6 +104,82 @@ pub struct TaskBundle {
     /// Empty for a flat round, whose locks go at render, and in bundles stored before it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pinned: BTreeSet<Address>,
+    /// What the round traced, so the task can be re-executed exactly as the quorum ran it: the
+    /// evidence a slashing check rests on. Absent in bundles stored before SDK v0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceContext>,
+}
+
+/// The inputs a round's trace ran under that the task row doesn't keep.
+///
+/// The row keeps the call (`call_data`, `from_address`, `value`) and the block it was first
+/// submitted at; a task re-anchored at head ran at a later block, and the anchor's hash, the
+/// state encoding and the simulation profile all change the signed digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceContext {
+    /// The block the call was traced against.
+    pub block_height: u64,
+    /// Its hash on the settling chain, signed through the digest's inputs commitment.
+    pub block_hash: B256,
+    /// `STATE_ENCODING` the round ran under, as configured (`legacy`, `canonical`, `prestate-net`).
+    pub state_encoding: String,
+    /// `GK_SIM_PROFILE` the round ran under (`chain`, `unbounded`).
+    pub sim_profile: String,
+    /// The gas limits the call was traced under, signed through the inputs commitment. Absent in
+    /// bundles stored before the commitment bound them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas: Option<TraceGas>,
+    /// The nested expiry the call was traced as a tree under, when the round was announced for
+    /// nested settlement. Set even when the tree came out as one frame and the round settled flat:
+    /// its program is the frame tracer's, not the flat encoder's, so re-executing it needs the
+    /// same trace. Absent for a round traced flat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_expiry: Option<u64>,
+    /// The gas-analyzer revision the round ran ([`crate::config::GAS_ANALYZER_REV`]). Absent in
+    /// bundles stored before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzer_rev: Option<String>,
+    /// The nesting cost model a tree-traced round priced its frames with
+    /// ([`crate::config::nesting_cost_model_label`]); absent for a round traced flat, which
+    /// doesn't depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nesting_cost_model: Option<String>,
+    /// The hash `block_height` had on the simulation endpoint the router traced on. Off the
+    /// chain RPC a round doesn't check it against `block_hash` (a fork's never matches), so a
+    /// slashing check can judge the round only when the two are equal. Absent in bundles stored
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced_hash: Option<B256>,
+}
+
+impl TraceContext {
+    /// The context of a task traced under this process's configuration.
+    pub fn current(
+        block_height: u64,
+        block_hash: B256,
+        gas: TraceGas,
+        nested_expiry: Option<u64>,
+    ) -> Self {
+        Self {
+            block_height,
+            block_hash,
+            gas: Some(gas),
+            nested_expiry,
+            analyzer_rev: Some(crate::config::GAS_ANALYZER_REV.to_owned()),
+            nesting_cost_model: nested_expiry.map(|_| crate::config::nesting_cost_model_label()),
+            state_encoding: crate::config::state_encoding_label(crate::config::state_encoding())
+                .to_owned(),
+            sim_profile: crate::config::sim_profile_label(crate::config::sim_profile()).to_owned(),
+            traced_hash: None,
+        }
+    }
+
+    /// Marks the round as traced as a tree under `expiry_block`, with the cost model that priced
+    /// its frames: for a tree that came out as one frame, rendered on the flat path.
+    pub fn traced_as_tree(&mut self, expiry_block: u64) {
+        self.nested_expiry = Some(expiry_block);
+        self.nesting_cost_model = Some(crate::config::nesting_cost_model_label());
+    }
 }
 
 /// The tree-only arguments of `verifyAndUpdateTree`, plus the contracts the tree pins.
@@ -189,6 +271,7 @@ mod tests {
             transition_index: 3,
             target_address: Address::from([0x33; 20]),
             target_function: FixedBytes::<4>::from([0x01, 0x02, 0x03, 0x04]),
+            inputs_hash: Default::default(),
             storage_updates: Bytes::from(vec![0x09]),
             chain_id: 1,
             value: U256::ZERO,
@@ -200,6 +283,20 @@ mod tests {
             },
             nested: None,
             pinned: BTreeSet::from([Address::from([0x33; 20]), Address::from([0x77; 20])]),
+            trace: Some(TraceContext {
+                block_height: 1060,
+                block_hash: B256::repeat_byte(0x44),
+                state_encoding: "prestate-net".to_owned(),
+                sim_profile: "chain".to_owned(),
+                gas: Some(TraceGas {
+                    gas_limit: 3_000_000,
+                    block_gas_limit: 0,
+                }),
+                nested_expiry: None,
+                analyzer_rev: Some("9da79cc".to_owned()),
+                nesting_cost_model: None,
+                traced_hash: Some(B256::repeat_byte(0x44)),
+            }),
         };
         let json = serde_json::to_value(&bundle).unwrap();
         assert_eq!(json["proof"]["scheme"], "schnorr");

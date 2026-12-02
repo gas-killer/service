@@ -17,6 +17,10 @@
 #
 #   SDK_DIR=../solidity-sdk ./scripts/examples/fetch_examples.sh
 #
+# SDK_REF pins the examples repo's lib/solidity-sdk submodule to a solidity-sdk commit other than
+# the one the examples repo records, so both trees build against the SDK revision this service
+# speaks (its interface IDs must match the router's). Empty keeps the examples repo's own pin.
+#
 # The example contracts resolve the Gas Killer SDK, EigenLayer, and OpenZeppelin through
 # nested submodules, so the recursive clone pulls a few hundred MB on a cold run.
 #
@@ -27,6 +31,10 @@ set -euo pipefail
 EXAMPLES_REPO="${EXAMPLES_REPO:-https://github.com/gas-killer/example-contracts}"
 EXAMPLES_REF="${EXAMPLES_REF:-84a70a3c6e768e7dd8a01aec5668b60b4c86356a}"
 EXAMPLES_DIR="${EXAMPLES_DIR:-.examples/example-contracts}"
+# solidity-sdk v0.3.0 (inputs commitment with gas limits and 7702 authorizations, VERSION-led
+# digest): interface IDs 0xe7de2554 / 0xcca9d500.
+# Drop once the examples repo pins it itself.
+SDK_REF="${SDK_REF-b8de1faa05e509ebafbde777ccef2f8259df3209}"
 
 # The Gas Killer SDK is a submodule of the examples repo, and it carries its own examples
 # (array-summation, reentrant-checkpoint) that the manifest also deploys. It builds under its own
@@ -82,8 +90,21 @@ git -C "$EXAMPLES_DIR" checkout --detach "$EXAMPLES_REF" 2>/dev/null \
 echo "🔗 syncing submodules (recursive)"
 git -C "$EXAMPLES_DIR" submodule update --init --recursive
 
+if [ -n "$SDK_REF" ]; then
+  echo "🔖 pinning $SDK_SUBDIR at $SDK_REF"
+  git -C "$EXAMPLES_DIR/$SDK_SUBDIR" fetch origin "$SDK_REF"
+  git -C "$EXAMPLES_DIR/$SDK_SUBDIR" checkout --detach "$SDK_REF"
+  git -C "$EXAMPLES_DIR/$SDK_SUBDIR" submodule update --init --recursive
+fi
+
 echo "🔨 building the example contracts"
-(cd "$EXAMPLES_DIR" && forge build)
+if [ -n "$SDK_REF" ]; then
+  # The examples repo's tests and helpers call the SDK API of its own pin, so with the SDK moved
+  # only the deployable sources are built.
+  (cd "$EXAMPLES_DIR" && forge build src)
+else
+  (cd "$EXAMPLES_DIR" && forge build)
+fi
 
 SDK_TREE="${SDK_DIR:-$EXAMPLES_DIR/$SDK_SUBDIR}"
 echo "🔨 building the SDK's own examples ($SDK_TREE)"

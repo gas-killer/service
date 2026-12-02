@@ -121,7 +121,12 @@ pub struct IngressHandles {
 /// Creates the ingress task channel and, when `INGRESS=true`, spawns the HTTP
 /// server (`/tasks`, `/healthz`, `/avs-metadata`) on `INGRESS_ADDRESS`
 /// (default `0.0.0.0:8080`).
-pub async fn create_ingress(metrics: Arc<MetricsCollector>) -> Result<IngressHandles> {
+///
+/// `slash_runtime` is where slash checks run, off the signing runtime and its trace pool.
+pub async fn create_ingress(
+    metrics: Arc<MetricsCollector>,
+    slash_runtime: Option<gas_killer_common::TracePool>,
+) -> Result<IngressHandles> {
     let (sender, receiver) = task_channel();
     let queue_depth = task_queue_depth();
 
@@ -247,6 +252,22 @@ pub async fn create_ingress(metrics: Arc<MetricsCollector>) -> Result<IngressHan
         });
     }
 
+    // `POST /admin/slash/check` re-executes rounds with the same validator the operators run.
+    // Built only when the admin API is on, and never fatal: without it that endpoint answers 503.
+    let slash_validator = if admin_key.is_some() {
+        match gas_killer_common::GasKillerValidator::new() {
+            Ok(validator) => Some(crate::slash::SlashChecker::new(
+                Arc::new(validator),
+                slash_runtime,
+            )),
+            Err(e) => {
+                tracing::warn!("slash checks disabled: could not build a validator: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let store_for_return = store.clone();
     let rate_limiter = Arc::new(KeyRateLimiter::new(gas_killer_common::rate_limit_rpm()));
     let ingress_state = IngressState::new(
@@ -260,7 +281,8 @@ pub async fn create_ingress(metrics: Arc<MetricsCollector>) -> Result<IngressHan
     )
     .with_store(store)
     .with_admin_key(admin_key)
-    .with_rpc_health(rpc_health);
+    .with_rpc_health(rpc_health)
+    .with_slash_validator(slash_validator);
     // Plain tokio::spawn works: the commonware tokio runtime shares the ambient
     // reactor with axum.
     tokio::spawn(async move {

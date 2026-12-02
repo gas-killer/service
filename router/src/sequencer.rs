@@ -7,11 +7,11 @@
 use crate::ingress::GasKillerTaskRequest;
 use crate::metrics::MetricsCollector;
 use crate::store::{Settlement, SqliteStore, TaskStatus};
-use gas_killer_common::task_data::GasKillerTaskData;
+use gas_killer_common::task_data::{GasKillerTaskData, TraceGas};
 use gas_killer_common::{ChainRole, GasKillerValidator, NestedSpec, TracePool, TreeTrace};
 use gas_killer_common::{PayloadView, TaskBundle};
 
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, B256, Bytes};
 use anyhow::{Context, Result, bail};
 use commonware_cryptography::{Hasher, Sha256};
 use std::collections::BTreeSet;
@@ -39,6 +39,9 @@ pub struct QueuedTask {
     pub read_failures: u32,
     /// Held back until then after such a session, so a failing RPC is not retried back to back.
     pub not_before: Option<tokio::time::Instant>,
+    /// Set once a session failed because the task's anchor block was reorged out and the task
+    /// went back to re-anchor at head. A second reorged anchor fails the task.
+    pub reorg_requeued: bool,
 }
 
 impl QueuedTask {
@@ -50,6 +53,7 @@ impl QueuedTask {
             reanchor: false,
             read_failures: 0,
             not_before: None,
+            reorg_requeued: false,
         }
     }
 
@@ -65,8 +69,9 @@ impl QueuedTask {
     }
 }
 
-/// Longest a re-anchored task waits for the simulation endpoint to import the head it is traced
-/// at: two L1 blocks with margin. An endpoint further behind is stalled, not lagging.
+/// Longest a task waits for an endpoint to import the block it is anchored at (the simulation
+/// endpoint for a re-anchored head, the chain RPC for the anchor's hash): two L1 blocks with
+/// margin. An endpoint further behind is stalled, not lagging.
 const SIM_CATCH_UP: Duration = Duration::from_secs(30);
 
 pub type TaskSender = UnboundedSender<QueuedTask>;
@@ -83,20 +88,79 @@ pub fn task_queue_depth() -> TaskQueueDepth {
     Arc::new(AtomicUsize::new(0))
 }
 
+/// How many times the router traces a task whose trace saw another anchor hash than the task's.
+const ANCHOR_TRACE_ATTEMPTS: u32 = 3;
+/// The pause before tracing again after such a trace.
+const ANCHOR_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Runs `trace`, again after a pause while it fails with [`AnchorMoved`], up to
+/// [`ANCHOR_TRACE_ATTEMPTS`] times. The task's hash was read from the chain RPC just before; a
+/// trace there that saw another one ran on a backend still on another fork, or mid-reorg, and a
+/// moment later the two usually agree. A reorg that sticks fails every attempt, and the session's
+/// reorg check re-anchors the task.
+///
+/// [`AnchorMoved`]: gas_killer_common::AnchorMoved
+async fn retry_anchor_moved<T, F, Fut>(mut trace: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match trace().await {
+            Err(e) if attempt < ANCHOR_TRACE_ATTEMPTS && gas_killer_common::anchor_moved(&e) => {
+                warn!(attempt, error = %format!("{e:#}"), "trace saw another anchor hash; tracing again");
+                tokio::time::sleep(ANCHOR_RETRY_PAUSE).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Runs `work` in a slot of `traces` when the router has a trace pool, else where it is.
+async fn on_trace_pool<T, F>(traces: Option<&TracePool>, work: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match traces {
+        Some(traces) => traces.run(work).await,
+        None => work.await,
+    }
+}
+
 /// What the router's own trace of a task produced.
 #[derive(Debug, Clone)]
 pub enum Traced {
-    /// A flat program for `verifyAndUpdate`.
-    Flat(Bytes),
+    /// A flat program for `verifyAndUpdate`, the gas limits it was traced under, and the hash
+    /// its anchor block had on the endpoint it ran on (unknown for a stored program).
+    Flat(Bytes, TraceGas, Option<B256>),
     /// The task split into frames; a single-frame tree still settles through `verifyAndUpdate`.
     Tree(Arc<TreeTrace>),
 }
 
 impl Traced {
+    /// The gas limits the trace ran under, which the signed inputs commitment binds.
+    pub fn gas(&self) -> TraceGas {
+        match self {
+            Self::Flat(_, gas, _) => *gas,
+            Self::Tree(tree) => tree.gas,
+        }
+    }
+
+    /// The hash the anchor block had on the endpoint the trace ran on, when known.
+    pub fn anchor_hash(&self) -> Option<B256> {
+        match self {
+            Self::Flat(_, _, hash) => *hash,
+            Self::Tree(tree) => tree.anchor_hash,
+        }
+    }
+
     /// The program `verifyAndUpdate` applies, when the task settles flat.
     pub fn flat_program(&self) -> Option<&Bytes> {
         match self {
-            Self::Flat(program) => Some(program),
+            Self::Flat(program, ..) => Some(program),
             Self::Tree(tree) if !tree.is_nested() => Some(&tree.root_program),
             Self::Tree(_) => None,
         }
@@ -105,7 +169,7 @@ impl Traced {
     /// Every contract whose transition counter settling the task moves, `root` included.
     pub fn counter_moves(&self, root: Address) -> BTreeSet<Address> {
         let mut moved = match self {
-            Self::Flat(_) => BTreeSet::new(),
+            Self::Flat(..) => BTreeSet::new(),
             Self::Tree(tree) => tree.counter_moves.clone(),
         };
         moved.insert(root);
@@ -284,6 +348,8 @@ struct ResolvedTask {
     chain_role: ChainRole,
     /// The block the call is traced at: the client's, or head once re-anchored.
     block_height: u64,
+    /// That block's hash on the settling chain, signed as part of the task's inputs.
+    block_hash: B256,
     nested: Option<NestedSpec>,
 }
 
@@ -297,6 +363,7 @@ impl ResolvedTask {
             from_address: self.task.body.from_address,
             value: self.task.body.value,
             block_height: self.block_height,
+            block_hash: self.block_hash,
             chain_id: self.chain_id,
         }
     }
@@ -470,6 +537,16 @@ impl TaskDispatcher {
             task.body.block_height
         };
 
+        // Signed through the digest's inputs commitment, so a slasher re-executing the task
+        // knows which state it ran against, and every node checks it sees the same block. A
+        // client may name a block the chain RPC hasn't imported yet: the read retries until the
+        // block arrives, within one catch-up budget.
+        let block_hash = self
+            .validator
+            .anchor_block_hash(chain_role, block_height, SIM_CATCH_UP)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read the anchor block's hash: {e:#}"))?;
+
         let nested = match self.nested_buffer {
             Some(buffer) => {
                 self.validator
@@ -494,6 +571,7 @@ impl TaskDispatcher {
             sim_rpc_url,
             chain_role,
             block_height,
+            block_hash,
             nested,
         })
     }
@@ -504,10 +582,19 @@ impl TaskDispatcher {
         let metrics = self.metrics.clone();
         let traced = resolved.task_data();
         let rpc_url = resolved.sim_rpc_url.clone();
+        let same_endpoint = self.validator.sim_is_chain_rpc(resolved.chain_role);
+        let traces = self.traces.clone();
+        // Each attempt takes a trace slot of its own, so the pause between attempts holds none.
         if let Some(spec) = resolved.nested {
-            return self.start_trace(async move {
+            return RouterTrace::spawn(async move {
                 let start = Instant::now();
-                let tree = validator.trace_tree(&traced, &spec).await?;
+                let tree = retry_anchor_moved(|| {
+                    let (validator, task) = (Arc::clone(&validator), traced.clone());
+                    on_trace_pool(traces.as_ref(), async move {
+                        validator.trace_tree(&task, &spec).await
+                    })
+                })
+                .await?;
                 if let Some(m) = &metrics {
                     m.storage_computation_seconds
                         .observe(start.elapsed().as_secs_f64());
@@ -525,24 +612,27 @@ impl TaskDispatcher {
                 Ok(Traced::Tree(Arc::new(tree)))
             });
         }
-        self.start_trace(async move {
+        RouterTrace::spawn(async move {
             let start = Instant::now();
-            let analysis = validator
-                .analyze_transaction(
-                    &rpc_url,
-                    traced.target_address,
-                    &traced.call_data,
-                    Some(traced.from_address),
-                    Some(traced.value),
-                    traced.block_height,
-                )
-                .await
-                .context("Failed to compute storage updates")?;
+            let gas_killer_common::FlatTrace {
+                program: storage_updates,
+                gas,
+                anchor_hash,
+            } = retry_anchor_moved(|| {
+                let (validator, task, url) =
+                    (Arc::clone(&validator), traced.clone(), rpc_url.clone());
+                on_trace_pool(traces.as_ref(), async move {
+                    validator
+                        .flat_trace_at(&url, &task, None, same_endpoint)
+                        .await
+                })
+            })
+            .await
+            .context("Failed to compute storage updates")?;
             if let Some(m) = &metrics {
                 m.storage_computation_seconds
                     .observe(start.elapsed().as_secs_f64());
             }
-            let storage_updates = analysis.storage_updates;
 
             let mut storage_hasher = Sha256::new();
             storage_hasher.update(&storage_updates);
@@ -555,20 +645,21 @@ impl TaskDispatcher {
                 target_address = %traced.target_address,
                 target_function = %traced.call_data.get(..4).map(hex::encode).unwrap_or_default(),
                 chain_id = traced.chain_id,
+                gas_limit = gas.gas_limit,
                 "Sequencer computed storage updates"
             );
-            Ok(Traced::Flat(storage_updates.into()))
+            Ok(Traced::Flat(storage_updates.into(), gas, Some(anchor_hash)))
         })
     }
 
+    /// Starts `trace` as the router's trace of a task, in one slot of the trace pool.
+    #[cfg(test)]
     fn start_trace<F>(&self, trace: F) -> RouterTrace
     where
         F: Future<Output = Result<Traced>> + Send + 'static,
     {
-        match self.traces.clone() {
-            Some(traces) => RouterTrace::spawn(async move { traces.run(trace).await }),
-            None => RouterTrace::spawn(trace),
-        }
+        let traces = self.traces.clone();
+        RouterTrace::spawn(async move { on_trace_pool(traces.as_ref(), trace).await })
     }
 }
 
@@ -650,6 +741,50 @@ impl TaskDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trace that saw another anchor hash is retried, and only that failure is.
+    #[tokio::test(start_paused = true)]
+    async fn a_trace_that_saw_another_anchor_is_retried() {
+        let moved = || {
+            anyhow::Error::new(gas_killer_common::AnchorMoved {
+                block_height: 9,
+                traced: B256::repeat_byte(1),
+                task: B256::repeat_byte(2),
+            })
+            .context("Gas analysis failed")
+        };
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let settled = retry_anchor_moved(|| async {
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Err(moved()),
+                _ => Ok(7),
+            }
+        })
+        .await;
+        assert_eq!(settled.unwrap(), 7);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let stuck: Result<()> = retry_anchor_moved(|| async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(moved())
+        })
+        .await;
+        assert!(gas_killer_common::anchor_moved(&stuck.unwrap_err()));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            ANCHOR_TRACE_ATTEMPTS
+        );
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let other: Result<()> = retry_anchor_moved(|| async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(anyhow::anyhow!("connection reset"))
+        })
+        .await;
+        assert!(other.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
     use crate::store::TaskStatus;
     use alloy::primitives::{Address, B256, FixedBytes, U256};
     use gas_killer_common::BundleProof;
@@ -688,6 +823,7 @@ mod tests {
             sim_rpc_url: "http://localhost:8545".to_owned(),
             chain_role: ChainRole::L1,
             block_height: 12345,
+            block_hash: B256::repeat_byte(0xab),
             nested: None,
         };
         let task_data = resolved.task_data();
@@ -695,6 +831,7 @@ mod tests {
         assert_eq!(task_data.transition_index, 42);
         assert_eq!(task_data.target_address, Address::from([1u8; 20]));
         assert_eq!(task_data.block_height, 12345);
+        assert_eq!(task_data.block_hash, B256::repeat_byte(0xab));
         assert_eq!(task_data.chain_id, 1);
         assert!(task_data.storage_updates.is_empty());
     }
@@ -704,7 +841,11 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let trace = RouterTrace::spawn(async move {
             released.await.ok();
-            Ok(Traced::Flat(Bytes::from(vec![7u8])))
+            Ok(Traced::Flat(
+                Bytes::from(vec![7u8]),
+                TraceGas::default(),
+                None,
+            ))
         });
 
         let first_wait = tokio::time::timeout(std::time::Duration::from_millis(20), trace.wait());
@@ -762,6 +903,7 @@ mod tests {
             transition_index: 0,
             target_address: Address::from([0x11; 20]),
             target_function: FixedBytes::<4>::from([0x12, 0x34, 0x56, 0x78]),
+            inputs_hash: Default::default(),
             storage_updates: Bytes::new(),
             chain_id: 31337,
             value: U256::ZERO,
@@ -773,6 +915,7 @@ mod tests {
             },
             nested: None,
             pinned: BTreeSet::new(),
+            trace: None,
         }
     }
 
@@ -790,7 +933,11 @@ mod tests {
 
         let trace = dispatcher.start_trace(async {
             let thread = std::thread::current().name().unwrap_or_default().to_owned();
-            Ok(Traced::Flat(Bytes::from(thread.into_bytes())))
+            Ok(Traced::Flat(
+                Bytes::from(thread.into_bytes()),
+                TraceGas::default(),
+                None,
+            ))
         });
         assert_eq!(
             trace.wait().await.unwrap().flat_program(),
@@ -832,7 +979,13 @@ mod tests {
             .expect("dropping the last handle must abort the trace")
             .ok();
 
-        let next = dispatcher.start_trace(async { Ok(Traced::Flat(Bytes::from_static(b"next"))) });
+        let next = dispatcher.start_trace(async {
+            Ok(Traced::Flat(
+                Bytes::from_static(b"next"),
+                TraceGas::default(),
+                None,
+            ))
+        });
         let traced = tokio::time::timeout(std::time::Duration::from_secs(1), next.wait())
             .await
             .expect("the abandoned trace's slot must be free again");

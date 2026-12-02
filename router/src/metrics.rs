@@ -75,16 +75,20 @@ pub enum HeightOutcome {
     Refused,
     /// A contract the settlement pins was held by another task; the task went back to the queue.
     Deferred,
+    /// The round failed because its anchor block was reorged out; the task went back to the
+    /// queue to re-anchor at head.
+    Reorged,
 }
 
 impl HeightOutcome {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Ready,
         Self::Failed,
         Self::TimedOut,
         Self::TraceFailed,
         Self::Refused,
         Self::Deferred,
+        Self::Reorged,
     ];
 
     /// The `outcome` label value for this disposition.
@@ -96,6 +100,7 @@ impl HeightOutcome {
             Self::TraceFailed => "trace_failed",
             Self::Refused => "refused",
             Self::Deferred => "deferred",
+            Self::Reorged => "reorged",
         }
     }
 }
@@ -661,6 +666,7 @@ mod tests {
             HeightOutcome::TraceFailed => 3,
             HeightOutcome::Refused => 4,
             HeightOutcome::Deferred => 5,
+            HeightOutcome::Reorged => 6,
         };
         for (index, outcome) in HeightOutcome::ALL.into_iter().enumerate() {
             assert_eq!(slot(outcome), index);

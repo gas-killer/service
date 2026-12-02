@@ -46,7 +46,9 @@ eigen-services-operatorsinfo = "2.0.0"
 eigen-utils = "2.0.0"
 futures = "0.3.31"
 futures-util = "0.3.31"
-gas-analyzer = { git = "https://github.com/gas-killer/gas-analyzer", package = "gas-analyzer-evmsketch" }
+# Pinned to gas-killer/gas-analyzer#289's head (feat/slashing-mvp) by commit, so a force-push or
+# the branch's deletion after merge can't move or break it; re-pin to the merge once it lands.
+gas-analyzer = { git = "https://github.com/gas-killer/gas-analyzer", package = "gas-analyzer-evmsketch", rev = "7e330da2a89142f13b4cdb20a476b4b49143d28f" }
 gas-killer-common = { path = "common" }
 governor = "0.10.4"
 hex = "0.4"

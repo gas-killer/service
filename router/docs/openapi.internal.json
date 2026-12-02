@@ -845,6 +845,103 @@
           }
         ]
       }
+    },
+    "/admin/slash/check": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Check a signed round for fraud",
+        "description": "Re-executes a task's signed inputs (caller, anchor block, calldata, gas limits) exactly as the operators traced them and compares the result with the program the quorum signed. `fraud` (the program differs, or the call reverts or changes nothing at the anchor) carries the evidence, every signer, and the `GasKillerSlasher.slash` calldata for the slashing authority to submit; the router never submits it. `inconclusive` means nobody should be slashed for this task: its anchor was reorged, the simulation endpoint lacks the signed anchor (a fork) or the round's own trace ran at another hash, the router's encoding, simulation profile, gas-analyzer revision or nesting cost model differs from the round's, the round predates the recorded context, the re-execution resolved other gas limits, an honest trace splits the call into frames the round signed as one, it settled as a nested tree, or the trace failed deterministically. `retry` means a transient failure stopped the check (an RPC error, an endpoint lagging or mid-reorg, or a check that ran past five minutes or waited that long behind another); run it again. Checks run one at a time. Naming the signers of a fraud reads the registry's state at the round's reference block and earlier, so the chain RPC must be an archive node; a pruned one answers `retry` for every fraud. It also replays the registry's membership history, which the router keeps between checks: a check that ran out of time on a long history carries on where it stopped when run again.",
+        "operationId": "slash_check_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SlashCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The verdict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SlashCheckReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid JSON. Returned with code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `ADMIN_KEY`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such task.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The task has no signed round yet. Returned with code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error: the task store failed, the stored bundle doesn't parse, or no provider is configured for the target's chain. A failed chain or simulation read is not one: it answers 200 with verdict `retry`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The admin API, persistence, or the re-execution validator is not configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1286,6 +1383,186 @@
           }
         }
       },
+      "SlashCheckReport": {
+        "type": "object",
+        "description": "The answer to `POST /admin/slash/check`.",
+        "required": [
+          "verdict",
+          "reason",
+          "task_id",
+          "signers"
+        ],
+        "properties": {
+          "verdict": {
+            "$ref": "#/components/schemas/Verdict"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the verdict is what it is, in a sentence."
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "signed_digest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HexBytes",
+                "description": "The digest the quorum signed."
+              }
+            ]
+          },
+          "recomputed_digest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HexBytes",
+                "description": "The digest an honest trace of the signed inputs produces, when the trace ran."
+              }
+            ]
+          },
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SlashEvidenceView",
+                "description": "The signed inputs and signature, once the stored record reproduces the signed digest."
+              }
+            ]
+          },
+          "signers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Address"
+            },
+            "description": "For a fraud verdict: every operator that signed, ascending, i.e. the `accused` argument."
+          },
+          "slash_calldata": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HexBytes",
+                "description": "For a fraud verdict: `GasKillerSlasher.slash(evidence, inputs, signers, reasonUri)` calldata."
+              }
+            ]
+          }
+        }
+      },
+      "SlashCheckRequest": {
+        "type": "object",
+        "description": "Body of `POST /admin/slash/check`.",
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "The task whose signed round to re-execute."
+          },
+          "reason_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the re-execution is published, embedded in the rendered `slash` call. Defaults to\n`gas-killer:task/<task_id>`."
+          }
+        }
+      },
+      "SlashEvidenceView": {
+        "type": "object",
+        "description": "The fields of `GasKillerSlasher`'s `SlashEvidence` and `TracedInputs`, flattened, as the\nslashing authority submits them to `slash`. `inputs_hash` is the commitment as signed;\n`caller`, `anchor_block_*`, `call_data` and the gas limits are its preimage, with an empty\nauthorization list (a task never carries one).",
+        "required": [
+          "target",
+          "transition_index",
+          "target_function",
+          "inputs_hash",
+          "storage_updates",
+          "value",
+          "caller",
+          "anchor_block_number",
+          "anchor_block_hash",
+          "call_data",
+          "gas_limit",
+          "block_gas_limit",
+          "s",
+          "r_addr",
+          "non_signers",
+          "ref_block"
+        ],
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "transition_index": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "target_function": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "inputs_hash": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "storage_updates": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "value": {
+            "$ref": "#/components/schemas/HexUint256"
+          },
+          "caller": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "anchor_block_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "anchor_block_hash": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "call_data": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "gas_limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The transaction gas limit the call was traced under.",
+            "minimum": 0
+          },
+          "block_gas_limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The block gas limit it was traced under, or zero for the anchor block's own.",
+            "minimum": 0
+          },
+          "s": {
+            "$ref": "#/components/schemas/HexUint256"
+          },
+          "r_addr": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "non_signers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Address"
+            }
+          },
+          "ref_block": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "TaskAcceptedResponse": {
         "type": "object",
         "description": "Body returned by `POST /tasks` when a task is accepted: the id the client polls for status,\nand the task's current state.\n\n`deduplicated` is `true` when the submission collapsed onto an existing in-flight or `ready`\ntask rather than creating a new one. A retry keyed on `(key_id, target_address,\ntransition_index)` is idempotent, returning the original task id with a `200 OK`. A fresh\nsubmission carries `false` and a `202 Accepted`.",
@@ -1387,6 +1664,16 @@
         ],
         "description": "The state-transition slot to occupy. Send an integer to target a specific slot, or \"auto\" (or null, or omit the field) to let the router resolve the next available slot at dequeue time, which is what makes safe parallel submissions possible.",
         "default": "auto"
+      },
+      "Verdict": {
+        "type": "string",
+        "description": "What a re-execution concluded about a signed round.",
+        "enum": [
+          "honest",
+          "fraud",
+          "inconclusive",
+          "retry"
+        ]
       }
     },
     "securitySchemes": {

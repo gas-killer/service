@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, B256, Bytes};
 use anyhow::Result;
 use bytes::{Buf, BufMut};
 use commonware_codec::{EncodeSize, Read, ReadExt, Write};
@@ -16,7 +16,7 @@ use commonware_cryptography::sha256::Digest;
 use gas_analyzer::nested::{EncodedTree, FrameProgram, encode_frame_tree};
 use serde::{Deserialize, Serialize};
 
-use crate::task_data::GasKillerTaskData;
+use crate::task_data::{GasKillerTaskData, TraceGas};
 use crate::validator::deterministic;
 
 /// What a nested signing round fixes up front, carried to every node with the task.
@@ -71,6 +71,10 @@ pub struct TreeTrace {
     pub encoded: Option<EncodedTree>,
     /// What the quorum signs: the tree's root, or today's digest for a single frame.
     pub digest: Digest,
+    /// The gas limits the call was traced under, which the root's inputs commitment binds.
+    pub gas: TraceGas,
+    /// The hash the anchor block had on the endpoint the trace ran on, when known.
+    pub anchor_hash: Option<B256>,
 }
 
 impl TreeTrace {
@@ -88,6 +92,7 @@ pub fn build_tree_trace(
     task: &GasKillerTaskData,
     frames: Vec<FrameProgram>,
     counter_moves: BTreeSet<Address>,
+    gas: TraceGas,
     spec: &NestedSpec,
 ) -> Result<TreeTrace> {
     let Some(root) = frames.first() else {
@@ -95,13 +100,15 @@ pub fn build_tree_trace(
     };
     let root_program = gas_analyzer::nested::encoded_program(&root.updates);
     if frames.len() == 1 {
-        let digest = task.build_payload_hash(&root_program);
+        let digest = task.build_payload_hash(&root_program, gas);
         return Ok(TreeTrace {
             frames,
             counter_moves,
             root_program,
             encoded: None,
             digest,
+            gas,
+            anchor_hash: None,
         });
     }
 
@@ -117,6 +124,7 @@ pub fn build_tree_trace(
     let encoded = encode_frame_tree(
         &frames,
         task.function_selector(),
+        task.inputs_hash(gas),
         task.value,
         task.chain_id,
         spec.expiry_block,
@@ -132,6 +140,8 @@ pub fn build_tree_trace(
         root_program,
         encoded: Some(encoded),
         digest,
+        gas,
+        anchor_hash: None,
     })
 }
 
@@ -194,11 +204,15 @@ mod tests {
             &t,
             vec![frame(t.target_address, 4, vec![])],
             BTreeSet::new(),
+            TraceGas::default(),
             &NestedSpec { expiry_block: 99 },
         )
         .unwrap();
         assert!(!trace.is_nested());
-        assert_eq!(trace.digest, t.build_payload_hash(&trace.root_program));
+        assert_eq!(
+            trace.digest,
+            t.build_payload_hash(&trace.root_program, TraceGas::default())
+        );
     }
 
     #[test]
@@ -211,12 +225,16 @@ mod tests {
             &t,
             vec![root, child],
             BTreeSet::new(),
+            TraceGas::default(),
             &NestedSpec { expiry_block: 99 },
         )
         .unwrap();
         let encoded = trace.encoded.as_ref().expect("nested");
         assert_eq!(trace.digest, Digest::from(encoded.root.0));
-        assert_ne!(trace.digest, t.build_payload_hash(&trace.root_program));
+        assert_ne!(
+            trace.digest,
+            t.build_payload_hash(&trace.root_program, TraceGas::default())
+        );
     }
 
     /// The root contract hashes the submitted program into its leaf, so the rendered program
@@ -231,6 +249,7 @@ mod tests {
             &t,
             vec![root, child],
             BTreeSet::new(),
+            TraceGas::default(),
             &NestedSpec { expiry_block: 99 },
         )
         .unwrap();
@@ -241,6 +260,7 @@ mod tests {
                 t.chain_id,
                 t.target_address,
                 t.function_selector(),
+                t.inputs_hash(TraceGas::default()),
                 &trace.root_program,
                 t.value
             ),
@@ -262,6 +282,7 @@ mod tests {
                 t,
                 vec![root, child],
                 BTreeSet::new(),
+                TraceGas::default(),
                 &NestedSpec { expiry_block: 99 },
             )
             .unwrap()
@@ -274,7 +295,10 @@ mod tests {
         let leaf =
             |trace: &TreeTrace| Digest::from(trace.encoded.as_ref().unwrap().frame_leaves[0].0);
 
-        assert_eq!(leaf(&valued), t.build_payload_hash(&valued.root_program));
+        assert_eq!(
+            leaf(&valued),
+            t.build_payload_hash(&valued.root_program, TraceGas::default())
+        );
         assert_ne!(leaf(&valued), leaf(&unvalued));
         assert_ne!(valued.digest, unvalued.digest);
     }
@@ -290,6 +314,7 @@ mod tests {
                 &t,
                 vec![root, child],
                 BTreeSet::new(),
+                TraceGas::default(),
                 &NestedSpec { expiry_block: 99 }
             )
             .is_err()

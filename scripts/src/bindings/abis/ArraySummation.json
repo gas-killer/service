@@ -172,6 +172,11 @@
         "internalType": "bytes4"
       },
       {
+        "name": "inputsHash",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
         "name": "storageUpdates",
         "type": "bytes",
         "internalType": "bytes"
@@ -199,6 +204,11 @@
         "name": "targetFunction",
         "type": "bytes4",
         "internalType": "bytes4"
+      },
+      {
+        "name": "inputsHash",
+        "type": "bytes32",
+        "internalType": "bytes32"
       },
       {
         "name": "storageUpdates",
@@ -379,6 +389,11 @@
         "internalType": "bytes4"
       },
       {
+        "name": "inputsHash",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
         "name": "s",
         "type": "uint256",
         "internalType": "uint256"
@@ -425,6 +440,11 @@
             "name": "targetFunction",
             "type": "bytes4",
             "internalType": "bytes4"
+          },
+          {
+            "name": "inputsHash",
+            "type": "bytes32",
+            "internalType": "bytes32"
           },
           {
             "name": "s",
@@ -576,6 +596,11 @@
         "internalType": "uint256"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "MissingInputsHash",
+    "inputs": []
   },
   {
     "type": "error",
