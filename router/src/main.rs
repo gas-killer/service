@@ -157,6 +157,12 @@ fn main() {
     let trace_runtime =
         TraceRuntime::new(trace_concurrency).expect("failed to build the trace runtime");
     let traces = trace_runtime.pool();
+    // Slash checks get a runtime of their own, one at a time, so a check never takes a trace slot
+    // or a worker from the signing sessions. They are served only by the admin API.
+    let admin_api = std::env::var("ADMIN_KEY").is_ok_and(|k| !k.is_empty());
+    let slash_runtime =
+        admin_api.then(|| TraceRuntime::new(1).expect("failed to build the slash-check runtime"));
+    let slash_checks = slash_runtime.as_ref().map(TraceRuntime::pool);
 
     // Configure network
     let my_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
@@ -312,7 +318,7 @@ fn main() {
         // HTTP ingress (env-gated, unchanged endpoints). The returned sender is
         // kept alive below so the task channel never closes while running
         // without the HTTP server.
-        let ingress = create_ingress(Arc::clone(&metrics))
+        let ingress = create_ingress(Arc::clone(&metrics), slash_checks)
             .await
             .expect("Failed to create ingress");
 

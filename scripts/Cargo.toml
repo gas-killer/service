@@ -23,6 +23,10 @@ path = "setup_schnorr_operators.rs"
 name = "verify_message_hash_parity"
 path = "verify_message_hash_parity.rs"
 
+[[bin]]
+name = "slash"
+path = "slash.rs"
+
 [dependencies]
 alloy = { workspace = true }
 alloy-dyn-abi = { workspace = true }

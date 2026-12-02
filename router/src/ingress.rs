@@ -158,6 +158,9 @@ pub struct IngressState {
     /// reports its outcome here, and a degraded chain sheds new submissions. `None` disables both,
     /// for harnesses with no providers to watch.
     pub rpc_health: Option<Arc<RpcHealth>>,
+    /// Re-executes signed rounds for `POST /admin/slash/check`. `None` answers that endpoint with
+    /// 503; the rest of the API doesn't use it.
+    pub slash_validator: Option<crate::slash::SlashChecker>,
 }
 
 impl IngressState {
@@ -183,6 +186,7 @@ impl IngressState {
             avs_metadata,
             store: None,
             rpc_health: None,
+            slash_validator: None,
         }
     }
 
@@ -202,7 +206,14 @@ impl IngressState {
             avs_metadata: AvsMetadata::default(),
             store: None,
             rpc_health: None,
+            slash_validator: None,
         }
+    }
+
+    /// Attaches the checker `POST /admin/slash/check` re-executes rounds with.
+    pub fn with_slash_validator(mut self, validator: Option<crate::slash::SlashChecker>) -> Self {
+        self.slash_validator = validator;
+        self
     }
 
     /// Attaches the durable SQLite store, returning the updated state for chained construction.
@@ -370,6 +381,8 @@ pub enum OnchainValidationError {
     ValueNotBound {
         value: U256,
     },
+    /// The target doesn't report the v0.3.0 interface, so it would reject every signature.
+    UnsupportedSdk,
     RpcError(String),
 }
 
@@ -399,7 +412,11 @@ impl fmt::Display for OnchainValidationError {
             ),
             Self::ValueNotBound { value } => write!(
                 f,
-                "value is {value} wei, but target_address does not report the Gas Killer SDK v0.2.0 interface, which a task carrying value requires: only a v0.2.0 target binds msg.value into the digest operators sign; upgrade the target's SDK or send the call with no value"
+                "value is {value} wei, but target_address does not report the Gas Killer SDK v0.3.0 interface, which a task carrying value requires: only a v0.3.0 target binds msg.value into the digest operators sign; upgrade the target's SDK"
+            ),
+            Self::UnsupportedSdk => write!(
+                f,
+                "target_address does not report the Gas Killer SDK v0.3.0 interface: an older SDK rebuilds a different digest than operators sign, so it would reject every round; upgrade the target's SDK"
             ),
             Self::RpcError(msg) => write!(f, "RPC error during onchain validation: {msg}"),
         }
@@ -426,7 +443,8 @@ impl From<OnchainValidationError> for ApiError {
             OnchainValidationError::TargetNotDeployedAtBlock { .. } => {
                 (StatusCode::BAD_REQUEST, ErrorCode::TargetNotDeployed)
             }
-            OnchainValidationError::ValueNotBound { .. } => {
+            OnchainValidationError::ValueNotBound { .. }
+            | OnchainValidationError::UnsupportedSdk => {
                 (StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest)
             }
             OnchainValidationError::RpcError(_) => {
@@ -554,26 +572,27 @@ async fn validate_onchain<P: Provider + Clone>(
         });
     }
 
-    // Operators sign a digest that binds the task's value, and only an SDK that binds it too
-    // accepts that signature. A target built from an older SDK hashes every task as zero-value:
-    // it would reject the round, and it is the kind of target that credits a deposit whether or
-    // not the ETH arrives. Every target reporting the v0.2.0 interface binds the value (and the
-    // chain id), so the check is that interface. It is a call rather than a bytecode scan so a
-    // proxied target answers through its implementation. A zero-value task for an older target
-    // is refused later, by the executor's interface check.
-    if !body.value.is_zero() {
-        let sdk = GasKillerSDK::new(body.target_address, provider.clone());
-        // A revert is the node answering, so it counts as a healthy call.
-        let answered = match sdk.supportsInterface(GAS_KILLER_INTERFACE_ID).call().await {
-            Ok(supported) => Ok(supported),
-            Err(err) if answered_without_support(&err) => Ok(false),
-            Err(err) => Err(err),
-        };
-        let binds_value = record_rpc(health, chain_id, answered)
-            .map_err(|e| OnchainValidationError::RpcError(e.to_string()))?;
-        if !binds_value {
-            return Err(OnchainValidationError::ValueNotBound { value: body.value });
-        }
+    // Operators sign the v0.3.0 digest, which binds the call's inputs, its value and the chain
+    // id, and only a v0.3.0 SDK rebuilds it: an older target would reject every round, after the
+    // operators had spent a signing session on it. A valued task is refused with its own reason,
+    // since an older SDK is also the kind of target that credits a deposit whether or not the
+    // ETH arrives. It is a call rather than a bytecode scan so a proxied target answers through
+    // its implementation.
+    let sdk = GasKillerSDK::new(body.target_address, provider.clone());
+    // A revert is the node answering, so it counts as a healthy call.
+    let answered = match sdk.supportsInterface(GAS_KILLER_INTERFACE_ID).call().await {
+        Ok(supported) => Ok(supported),
+        Err(err) if answered_without_support(&err) => Ok(false),
+        Err(err) => Err(err),
+    };
+    let supported = record_rpc(health, chain_id, answered)
+        .map_err(|e| OnchainValidationError::RpcError(e.to_string()))?;
+    if !supported {
+        return Err(if body.value.is_zero() {
+            OnchainValidationError::UnsupportedSdk
+        } else {
+            OnchainValidationError::ValueNotBound { value: body.value }
+        });
     }
 
     // Only validate the transition index if explicitly provided.
@@ -1949,6 +1968,125 @@ async fn wrap_framework_error(mut resp: Response) -> Response {
     resp
 }
 
+/// Body of `POST /admin/slash/check`.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct SlashCheckRequest {
+    /// The task whose signed round to re-execute.
+    pub task_id: String,
+    /// Where the re-execution is published, embedded in the rendered `slash` call. Defaults to
+    /// `gas-killer:task/<task_id>`.
+    #[serde(default)]
+    pub reason_uri: Option<String>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/slash/check",
+    tag = "Admin",
+    summary = "Check a signed round for fraud",
+    description = "Re-executes a task's signed inputs (caller, anchor block, calldata, gas \
+                   limits) exactly as the operators traced them and compares the result with the \
+                   program the quorum signed. `fraud` (the program differs, or the call reverts or \
+                   changes nothing at the anchor) carries the evidence, every signer, and the \
+                   `GasKillerSlasher.slash` calldata for the slashing authority to submit; the \
+                   router never submits it. `inconclusive` means nobody should be slashed for \
+                   this task: its anchor was reorged, the simulation endpoint lacks the signed \
+                   anchor (a fork) or the round's own trace ran at another hash, the router's \
+                   encoding, simulation profile, \
+                   gas-analyzer revision or nesting cost model differs from the round's, the \
+                   round predates the recorded context, the re-execution resolved other gas \
+                   limits, an honest trace splits the call into frames the round signed as one, \
+                   it settled as a nested tree, or the trace failed deterministically. `retry` \
+                   means a transient failure stopped the check (an RPC error, an endpoint \
+                   lagging or mid-reorg, or a check that ran past five minutes or waited that \
+                   long behind another); run it again. Checks run one at a time. Naming the \
+                   signers of a fraud reads the registry's state at the round's reference block \
+                   and earlier, so the chain RPC must be an archive node; a pruned one answers \
+                   `retry` for every fraud. It also replays the registry's membership history, \
+                   which the router keeps between checks: a check that ran out of time on a long \
+                   history carries on where it stopped when run again.",
+    security(("AdminAuth" = [])),
+    request_body = SlashCheckRequest,
+    responses(
+        (status = 200, description = "The verdict.", body = crate::slash::SlashCheckReport),
+        (
+            status = 400,
+            description = "The body is not valid JSON. Returned with code `INVALID_REQUEST`.",
+            body = ApiErrorEnvelope
+        ),
+        (status = 401, description = "Missing or invalid `ADMIN_KEY`.", body = ApiErrorEnvelope),
+        (status = 404, description = "No such task.", body = ApiErrorEnvelope),
+        (
+            status = 409,
+            description = "The task has no signed round yet. Returned with code `INVALID_REQUEST`.",
+            body = ApiErrorEnvelope
+        ),
+        (
+            status = 503,
+            description = "The admin API, persistence, or the re-execution validator is not \
+                           configured.",
+            body = ApiErrorEnvelope
+        ),
+        (
+            status = 500,
+            description = "An internal error: the task store failed, the stored bundle doesn't \
+                           parse, or no provider is configured for the target's chain. A failed \
+                           chain or simulation read is not one: it answers 200 with verdict \
+                           `retry`.",
+            body = ApiErrorEnvelope
+        )
+    )
+)]
+pub async fn slash_check_handler(
+    State(state): State<IngressState>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Result<Json<crate::slash::SlashCheckReport>, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let store = require_store(&state)?;
+    let validator = state.slash_validator.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::NotConfigured,
+            "Slash checks are not configured (the router could not build a validator)",
+        )
+    })?;
+    let request: SlashCheckRequest = serde_json::from_slice(&body).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    let reason_uri = request
+        .reason_uri
+        .clone()
+        .unwrap_or_else(|| format!("gas-killer:task/{}", request.task_id));
+
+    match crate::slash::check_task(store, validator, &request.task_id, &reason_uri).await {
+        Ok(report) => {
+            info!(
+                task_id = %report.task_id,
+                verdict = ?report.verdict,
+                reason = %report.reason,
+                "slash check"
+            );
+            Ok(Json(report))
+        }
+        Err(crate::slash::CheckError::NotFound) => Err(ApiError::not_found("task not found")),
+        Err(crate::slash::CheckError::NoSignedRound) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::InvalidRequest,
+            "the task has no signed round to check",
+        )),
+        Err(crate::slash::CheckError::Internal(e)) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("slash check failed: {e:#}"),
+        )),
+    }
+}
+
 /// Builds the ingress router.
 ///
 /// Adding a route here is three edits, because the OpenAPI document is generated from the
@@ -1967,6 +2105,7 @@ pub fn build_app() -> Router<IngressState> {
             post(create_api_key_handler).get(list_api_keys_handler),
         )
         .route("/admin/keys/:id", delete(revoke_api_key_handler))
+        .route("/admin/slash/check", post(slash_check_handler))
         .layer(axum::middleware::map_response(wrap_framework_error))
 }
 
@@ -3934,7 +4073,7 @@ mod tests {
                 transition_index,
                 target_address: Address::from([0x11; 20]),
                 target_function: alloy_primitives::FixedBytes::<4>::ZERO,
-                inputs_hash: alloy_primitives::B256::ZERO,
+                inputs_hash: Default::default(),
                 storage_updates: alloy_primitives::Bytes::new(),
                 chain_id: 31337,
                 value: U256::ZERO,
@@ -4391,7 +4530,8 @@ mod tests {
     //   1. eth_getCode        (detect_contract_chain, at latest)
     //   2. eth_blockNumber    (block-height check)
     //   3. eth_getCode        (target code at the requested block_height)
-    //   4. eth_call           (stateTransitionCount view call)
+    //   4. eth_call           (supportsInterface, the v0.3.0 SDK check)
+    //   5. eth_call           (stateTransitionCount view call)
 
     mod onchain {
         use super::*;
@@ -4430,6 +4570,32 @@ mod tests {
 
         fn push_block_number(asserter: &Asserter, n: u64) {
             asserter.push_success(&U64::from(n));
+        }
+
+        fn push_supported(asserter: &Asserter, supported: bool) {
+            asserter.push_success(&Bytes::from(supported.abi_encode()));
+        }
+
+        /// A zero-value task for a target without the v0.3.0 interface is refused too: the
+        /// target would reject the signature the operators produce for it.
+        #[tokio::test]
+        async fn a_task_is_refused_for_a_target_without_the_v0_3_0_interface() {
+            let (provider, asserter) = mock_provider();
+            push_code_exists(&asserter);
+            push_block_number(&asserter, 100);
+            push_code_exists(&asserter);
+            push_supported(&asserter, false);
+            let mut providers = HashMap::new();
+            providers.insert(ChainRole::L1, provider);
+
+            let err = validate_onchain(&providers, None, &valid_body())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OnchainValidationError::UnsupportedSdk),
+                "expected UnsupportedSdk, got {err}"
+            );
+            assert_eq!(ApiError::from(err).status, StatusCode::BAD_REQUEST);
         }
 
         fn push_state_transition_count(asserter: &Asserter, count: u64) {
@@ -4531,6 +4697,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, head);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             push_state_transition_count(&asserter, 5); // matches transition_index → passes
 
             let mut providers = HashMap::new();
@@ -4628,13 +4795,13 @@ mod tests {
             providers
         }
 
-        /// A value-bearing task is accepted for a target that reports the v0.2.0 interface.
+        /// A value-bearing task is accepted for a target that reports the v0.3.0 interface.
         #[tokio::test]
         async fn a_valued_task_is_accepted_for_a_value_bound_target() {
             let providers = valued_providers(|a| a.push_success(&Bytes::from(true.abi_encode())));
             validate_onchain(&providers, None, &valued_body())
                 .await
-                .expect("a v0.2.0 target accepts a valued task");
+                .expect("a v0.3.0 target accepts a valued task");
         }
 
         /// A target whose `supportsInterface` reverts can't bind the value, so a valued task is
@@ -4662,10 +4829,10 @@ mod tests {
             assert_eq!(api_err.code, ErrorCode::InvalidRequest);
         }
 
-        /// An older SDK answers `false` for the v0.2.0 interface, so the task is refused at ingress
+        /// An older SDK answers `false` for the v0.3.0 interface, so the task is refused at ingress
         /// rather than at render, after the operators have already signed it.
         #[tokio::test]
-        async fn a_valued_task_is_refused_for_a_target_without_the_v0_2_0_interface() {
+        async fn a_valued_task_is_refused_for_a_target_without_the_v0_3_0_interface() {
             let providers = valued_providers(|a| a.push_success(&Bytes::from(false.abi_encode())));
             let err = validate_onchain(&providers, None, &valued_body())
                 .await
@@ -4689,17 +4856,17 @@ mod tests {
             );
         }
 
-        /// A zero-value task never probes, so it works against every SDK version.
+        /// A zero-value task for a v0.3.0 target passes the same probe a valued one does.
         #[tokio::test]
-        async fn a_zero_value_task_skips_the_value_probe() {
-            let providers = valued_providers(|_| {});
+        async fn a_zero_value_task_is_accepted_for_a_v0_3_0_target() {
+            let providers = valued_providers(|a| push_supported(a, true));
             let body = GasKillerTaskRequestBody {
                 transition_index: None,
                 ..valid_body()
             };
             validate_onchain(&providers, None, &body)
                 .await
-                .expect("no probe is queued, so a probe would fail the call");
+                .expect("a v0.3.0 target accepts a zero-value task");
         }
 
         /// A provider that cannot serve state at the requested height leaves the request neither
@@ -4734,6 +4901,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100); // chain at 100, request wants 50 ✓
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             push_state_transition_count(&asserter, 10); // contract at 10, request provides 5 ✗
 
             let mut providers = HashMap::new();
@@ -4760,6 +4928,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100); // chain at 100 >= request 50 ✓
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             push_state_transition_count(&asserter, 5); // contract at 5, request at 5 ✓
 
             let mut providers = HashMap::new();
@@ -4776,6 +4945,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             push_state_transition_count(&asserter, 3); // contract at 3, request at 5 → ahead ✗
 
             let mut providers = HashMap::new();
@@ -4837,6 +5007,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             asserter.push_failure_msg("call reverted");
 
             let mut providers = HashMap::new();
@@ -4857,6 +5028,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_supported(&asserter, true);
             // No push_state_transition_count — the mock asserter would fail if it were called.
 
             let mut providers = HashMap::new();
@@ -4879,6 +5051,7 @@ mod tests {
             push_code_exists(&l2_asserter); // L2 does
             push_block_number(&l2_asserter, 100);
             push_code_exists(&l2_asserter); // deployed at the requested block_height
+            push_supported(&l2_asserter, true);
             push_state_transition_count(&l2_asserter, 5);
 
             let mut providers = HashMap::new();
