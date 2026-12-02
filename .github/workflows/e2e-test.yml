@@ -15,8 +15,9 @@ on:
 
 env:
   # solidity-sdk commit the nested legs build their examples from, until the examples repo pins
-  # an SDK with nested settlement and they can drop SDK_DIR.
-  NESTED_SDK_REF: 1231ce748dac570fd16ed47fcb715c3de08bbf09
+  # an SDK with nested settlement and they can drop SDK_DIR. Keep it equal to SDK_REF in
+  # scripts/examples/fetch_examples.sh, which every other leg builds against.
+  NESTED_SDK_REF: b8de1faa05e509ebafbde777ccef2f8259df3209
 
 jobs:
   e2e-test:
