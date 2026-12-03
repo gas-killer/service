@@ -114,6 +114,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      # The example-contracts checkout fetch_examples.sh clones, with ~20 nested submodules and
+      # their full history, plus its Foundry build output (#352). Keyed on the script, which pins
+      # EXAMPLES_REF; a hit skips the clone entirely and the script needs no network. A pin bump
+      # restores the previous checkout and fetches only the difference.
+      - name: Cache the example contracts
+        uses: actions/cache@v4
+        with:
+          path: .examples
+          key: examples-${{ runner.os }}-${{ hashFiles('scripts/examples/fetch_examples.sh') }}
+          restore-keys: |
+            examples-${{ runner.os }}-
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
