@@ -625,7 +625,8 @@ jobs:
           if [ "$EVENT_COUNT" -ge "$NUM_TRIGGERS" ]; then
             echo "✅ Expected number of events found: $EVENT_COUNT >= $NUM_TRIGGERS"
           else
-            echo "⚠️ Fewer events than expected: $EVENT_COUNT < $NUM_TRIGGERS"
+            echo "❌ Fewer events than expected: $EVENT_COUNT < $NUM_TRIGGERS"
+            exit 1
           fi
 
           echo "✅ All $SUCCESSFUL triggers completed successfully!"
