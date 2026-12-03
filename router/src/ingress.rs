@@ -1415,7 +1415,25 @@ async fn render_or_reject_payload<P: Provider + Clone>(
                 (count, false)
             }
         };
-    if current_count != bundle.transition_index {
+    // The sequencer gives a bundle the target's on-chain count (or a client's index, which must
+    // equal it), and tasks for one target wait on each other, so the chain's count never falls
+    // below a bundle's index. A lower read is stale: the freshness cache's copy from before an
+    // earlier transition landed, or a node behind the tip. The payload may still be good, so it
+    // is served rather than expired for good; the block window above still bounds it. Only a
+    // count past the index proves the bundle consumed. A cached count past the index needs no
+    // re-read: the count only grows, so it was already past when it was read.
+    if current_count < bundle.transition_index {
+        info!(
+            task_id = %task.id,
+            target = %bundle.target_address,
+            chain = ?role,
+            onchain_transition_count = current_count,
+            payload_transition_index = bundle.transition_index,
+            count_cached,
+            "transition count read below the ready task's index is stale; serving the payload"
+        );
+    }
+    if current_count > bundle.transition_index {
         let reason = format!(
             "bundle consumed: on-chain transition index is {current_count}, payload targets {}; re-request",
             bundle.transition_index
@@ -4107,7 +4125,7 @@ mod tests {
             let asserter = Asserter::new();
             asserter.push_success(&U64::from(40u64)); // block-window: L1 block within window
             asserter.push_success(&Bytes::from(vec![0x60, 0x00])); // detect_contract_chain: target code
-            asserter.push_success(&Bytes::from(U256::from(9u64).abi_encode())); // stateTransitionCount 9 != index 3
+            asserter.push_success(&Bytes::from(U256::from(9u64).abi_encode())); // stateTransitionCount 9 > index 3
 
             let provider = ProviderBuilder::new().connect_mocked_client(asserter);
             let mut providers = HashMap::new();
@@ -4120,6 +4138,71 @@ mod tests {
             assert_eq!(err.code, ErrorCode::PayloadExpired);
             let settled = store.get_task(&id).await.unwrap().unwrap();
             assert_eq!(settled.status, TaskStatus::Expired);
+        }
+
+        /// A count below the bundle's index can only be a stale read (a lagging node, or the
+        /// freshness cache's copy from before an earlier transition landed), so the payload is
+        /// served and the task stays ready (#547).
+        #[tokio::test]
+        async fn stale_check_serves_the_payload_when_the_count_reads_below_the_index() {
+            use alloy::sol_types::SolValue;
+            use alloy_primitives::{Bytes, U64};
+            use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+            let payload = fresh_payload(100);
+            let bundle = fresh_bundle(3, 100);
+            let (store, id) = ready_store_task(&payload, &bundle).await;
+            let task = store.get_task(&id).await.unwrap().unwrap();
+
+            let asserter = Asserter::new();
+            asserter.push_success(&U64::from(40u64)); // block-window: L1 block within window
+            asserter.push_success(&Bytes::from(vec![0x60, 0x00])); // detect_contract_chain: target code
+            asserter.push_success(&Bytes::from(U256::from(2u64).abi_encode())); // stateTransitionCount 2 < index 3
+
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+            let mut providers = HashMap::new();
+            providers.insert(ChainRole::L1, provider);
+            let freshness = FreshnessCache::default();
+
+            let served = render_or_reject_payload(&providers, &freshness, None, &store, &task)
+                .await
+                .unwrap();
+            assert_eq!(served, Some(payload));
+            let settled = store.get_task(&id).await.unwrap().unwrap();
+            assert_eq!(settled.status, TaskStatus::Ready);
+        }
+
+        /// The flake in #547: a poll caches the target's count, the previous transition lands
+        /// within the cache's TTL, and the next poll reads the old count. It must not expire the
+        /// task whose bundle is now exactly current.
+        #[tokio::test]
+        async fn stale_check_does_not_expire_on_a_cached_count_from_before_a_landing() {
+            use alloy_primitives::{Bytes, U64};
+            use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+            let payload = fresh_payload(100);
+            let bundle = fresh_bundle(3, 100);
+            let (store, id) = ready_store_task(&payload, &bundle).await;
+            let task = store.get_task(&id).await.unwrap().unwrap();
+
+            let asserter = Asserter::new();
+            asserter.push_success(&U64::from(40u64)); // block-window: L1 block within window
+            asserter.push_success(&Bytes::from(vec![0x60, 0x00])); // detect_contract_chain: target code
+            // No stateTransitionCount is queued: the count comes from the cache.
+
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+            let mut providers = HashMap::new();
+            providers.insert(ChainRole::L1, provider);
+            let freshness = FreshnessCache::default();
+            let target = fresh_bundle(3, 100).target_address;
+            freshness.store_transition_count(ChainRole::L1, target, 2); // read before index 2 landed
+
+            let served = render_or_reject_payload(&providers, &freshness, None, &store, &task)
+                .await
+                .unwrap();
+            assert_eq!(served, Some(payload));
+            let settled = store.get_task(&id).await.unwrap().unwrap();
+            assert_eq!(settled.status, TaskStatus::Ready);
         }
 
         #[tokio::test]
