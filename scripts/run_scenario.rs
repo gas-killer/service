@@ -337,10 +337,7 @@ async fn send_request(
     provider: Option<&ReadOnlyProvider>,
     index: usize,
 ) -> RequestResult {
-    let label = cfg
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("request {}", index + 1));
+    let label = request_label(cfg, index);
 
     let block_height = if cfg.block_height == 0 {
         current_block
@@ -573,8 +570,26 @@ fn print_result(result: &RequestResult, index: usize, total: usize) {
     }
 }
 
-/// The chain head, for requests with `block_height = 0`; `None` when no request in `requests`
-/// needs it. `main` requires `http_rpc` whenever any request does, so the provider is present then.
+fn request_label(cfg: &RequestConfig, index: usize) -> String {
+    cfg.label
+        .clone()
+        .unwrap_or_else(|| format!("request {}", index + 1))
+}
+
+/// The result for a request that was never sent because the chain head couldn't be read.
+fn head_read_failed(cfg: &RequestConfig, index: usize, error: &str) -> RequestResult {
+    RequestResult {
+        label: request_label(cfg, index),
+        status: 0,
+        api_success: false,
+        message: format!("not sent: couldn't read the chain head to anchor it: {error}"),
+        elapsed: Duration::ZERO,
+        on_chain: None,
+    }
+}
+
+/// The chain head, for requests with `block_height = 0`. Returns `0` when no request in
+/// `requests` needs it; `send_request` only reads the value for a `block_height = 0` request.
 async fn head_block_for(
     requests: &[RequestConfig],
     provider: Option<&ReadOnlyProvider>,
@@ -588,14 +603,19 @@ async fn head_block_for(
 
 /// Runs one scenario. A request with `block_height = 0` is anchored at the chain head read just
 /// before it is sent (#357):
-/// - serial: per request, since a request that settles mines a block, and anchoring the next one
-///   at the old head would expire its payload;
-/// - parallel: once for the scenario, since its requests are all in flight against the same head.
+/// - serial: per request, since a request that settles mines a block (`send_request` waits for
+///   the receipt), and anchoring the next one at the old head would expire its payload;
+/// - parallel: once for the scenario, shared by all its requests. So a parallel scenario with more
+///   than one `submit = true`, `block_height = 0` request still expires all but the first to
+///   settle; put those in a serial scenario.
+///
+/// A head that can't be read fails the requests it would have anchored, without sending them,
+/// and the run goes on.
 async fn run_scenario(
     endpoints: &Endpoints,
     scenario: &Scenario,
     provider: Option<Arc<ReadOnlyProvider>>,
-) -> Result<Vec<RequestResult>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Vec<RequestResult> {
     let total = scenario.requests.len();
     let delay_str = if scenario.mode == Mode::Serial && scenario.delay_between_ms > 0 {
         format!(", {}ms delay", scenario.delay_between_ms)
@@ -611,23 +631,47 @@ async fn run_scenario(
         Mode::Serial => {
             let mut results = Vec::with_capacity(total);
             for (i, req_cfg) in scenario.requests.iter().enumerate() {
-                let current_block =
-                    head_block_for(std::slice::from_ref(req_cfg), provider.as_deref()).await?;
-                if req_cfg.block_height == 0 {
-                    println!("  [{}/{total}] anchored at block {current_block}", i + 1);
-                }
-                let result =
-                    send_request(endpoints, req_cfg, current_block, provider.as_deref(), i).await;
+                let result = match head_block_for(
+                    std::slice::from_ref(req_cfg),
+                    provider.as_deref(),
+                )
+                .await
+                {
+                    Ok(current_block) => {
+                        if req_cfg.block_height == 0 {
+                            println!("  [{}/{total}] anchored at block {current_block}", i + 1);
+                        }
+                        send_request(endpoints, req_cfg, current_block, provider.as_deref(), i)
+                            .await
+                    }
+                    Err(e) => head_read_failed(req_cfg, i, &e.to_string()),
+                };
                 print_result(&result, i, total);
                 results.push(result);
                 if i + 1 < total && scenario.delay_between_ms > 0 {
                     sleep(Duration::from_millis(scenario.delay_between_ms)).await;
                 }
             }
-            Ok(results)
+            results
         }
         Mode::Parallel => {
-            let current_block = head_block_for(&scenario.requests, provider.as_deref()).await?;
+            let current_block = match head_block_for(&scenario.requests, provider.as_deref()).await
+            {
+                Ok(block) => block,
+                Err(e) => {
+                    let error = e.to_string();
+                    let results: Vec<_> = scenario
+                        .requests
+                        .iter()
+                        .enumerate()
+                        .map(|(i, req_cfg)| head_read_failed(req_cfg, i, &error))
+                        .collect();
+                    for (i, result) in results.iter().enumerate() {
+                        print_result(result, i, total);
+                    }
+                    return results;
+                }
+            };
             if scenario.requests.iter().any(|r| r.block_height == 0) {
                 println!("  anchored at block {current_block}");
             }
@@ -653,7 +697,7 @@ async fn run_scenario(
             for (i, result) in results.iter().enumerate() {
                 print_result(result, i, total);
             }
-            Ok(results)
+            results
         }
     }
 }
@@ -1030,7 +1074,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut all_results: Vec<RequestResult> = Vec::new();
 
     for scenario in &config.scenarios {
-        let results = run_scenario(&endpoints, scenario, provider.clone()).await?;
+        let results = run_scenario(&endpoints, scenario, provider.clone()).await;
         print_scenario_summary(&results);
         all_results.extend(results);
     }
@@ -1086,6 +1130,55 @@ mod tests {
             head_block_for(&requests, Some(&provider)).await.unwrap(),
             101
         );
+    }
+
+    /// A head that can't be read fails the requests it would have anchored, unsent, instead of
+    /// ending the run: serial per request, parallel for the whole scenario.
+    #[tokio::test]
+    async fn a_failed_head_read_fails_the_requests_not_the_run() {
+        use alloy::providers::mock::Asserter;
+        let endpoints = Endpoints {
+            client: Arc::new(Client::new()),
+            router_url: Arc::new("http://127.0.0.1:9".into()),
+            api_key: Arc::default(),
+            http_rpc: Arc::default(),
+            submit_turn: Arc::default(),
+        };
+        for mode in ["serial", "parallel"] {
+            let asserter = Asserter::new();
+            asserter.push_failure_msg("rate limited");
+            asserter.push_failure_msg("rate limited");
+            let provider = Arc::new(ProviderBuilder::new().connect_mocked_client(asserter));
+            let scenario: Scenario = toml::from_str(&format!(
+                r#"
+                name = "{mode}"
+                mode = "{mode}"
+                [[requests]]
+                target_address = "0x0000000000000000000000000000000000000001"
+                call_data = "0xdeadbeef"
+                from_address = "0x0000000000000000000000000000000000000002"
+                [[requests]]
+                label = "second"
+                target_address = "0x0000000000000000000000000000000000000001"
+                call_data = "0xdeadbeef"
+                from_address = "0x0000000000000000000000000000000000000002"
+                "#
+            ))
+            .unwrap();
+
+            let results = run_scenario(&endpoints, &scenario, Some(provider)).await;
+
+            assert_eq!(results.len(), 2, "{mode}");
+            assert_eq!(results[1].label, "second", "{mode}");
+            for result in &results {
+                assert!(!result.passed(), "{mode}");
+                assert!(
+                    result.message.contains("rate limited"),
+                    "{mode}: {}",
+                    result.message
+                );
+            }
+        }
     }
 
     /// A request with a fixed `block_height` needs no head, so none is read.
