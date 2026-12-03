@@ -94,7 +94,7 @@ See `values.yaml` for all available configuration options.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `global.environment` | Environment mode (LOCAL or TESTNET) | `LOCAL` |
+| `global.environment` | Environment mode: `LOCAL` (Anvil fork) or `TESTNET` (any live network, mainnet included). Any other value fails the render. | `LOCAL` |
 | `global.nodeCount` | Number of operator nodes | `3` |
 | `global.initTimeout` | Init container timeout in seconds | `300` |
 | `global.simProfile` | Tracked-function simulation profile (`chain` or `unbounded`), shared by the router and every node so their signed payloads agree. `unbounded` simulates under the pinned unbounded gas limits, allowing functions whose direct execution exceeds the block gas limit; it needs the RPC's execution cap lifted and pairs with `global.stateEncoding=prestate-net`. **Not production-ready — see the preconditions in `values.yaml` and gas-killer/service#356.** | `chain` |

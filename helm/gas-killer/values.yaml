@@ -15,7 +15,8 @@ global:
   # Environment mode: LOCAL or TESTNET
   # LOCAL: Uses Anvil with forked L1, auto-deploys AVS contracts to local fork
   #        Requires: secrets.forkUrl (L1 RPC to fork from)
-  # TESTNET: Connects directly to real L1 network
+  # TESTNET: Connects directly to a live L1 network, testnet or mainnet (the overrides file
+  #          picks which). Any other value, MAINNET included, fails the render.
   #          Requires: secrets.httpRpc (L1 RPC endpoint)
   #          AVS contracts are deployed to real L1
   environment: LOCAL

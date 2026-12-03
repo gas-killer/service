@@ -12,6 +12,8 @@
 #     --set kube-prometheus-stack.grafana.adminPassword=<password>
 
 global:
+  # TESTNET is the chart's mode for any live network, mainnet included. There is no MAINNET
+  # mode: the chart refuses to render with any value other than LOCAL or TESTNET.
   environment: TESTNET
 
 imagePullSecrets:
