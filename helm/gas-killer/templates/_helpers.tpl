@@ -49,6 +49,20 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+Rejects any global.environment other than LOCAL or TESTNET. Every template branches on those two
+literals, so any other value (a typo, or the MAINNET an old runbook suggested) would render
+neither branch: no Secret Manager fetch, no external RPC wiring, and nothing saying so.
+TESTNET means any live network, mainnet included; the overrides file picks which one.
+Included from configmap.yaml, which every install renders.
+*/}}
+{{- define "gas-killer.validateEnvironment" -}}
+{{- $env := .Values.global.environment -}}
+{{- if not (has $env (list "LOCAL" "TESTNET")) -}}
+{{- fail (printf "global.environment must be \"LOCAL\" or \"TESTNET\" (TESTNET covers every live network, mainnet included), got %q" (toString $env)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the bundled Anvil runs as a simulation fork beside an external chain RPC.
 
 Distinct from LOCAL mode, where the same workload is the chain itself rather than a fork of one.
