@@ -45,7 +45,7 @@ jobs:
           EOF
 
       - name: Check the Rust toolchain pin is consistent
-        run: ./scripts/check_toolchain_pin.sh
+        run: "$GITHUB_WORKSPACE/scripts/check_toolchain_pin.sh"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@master

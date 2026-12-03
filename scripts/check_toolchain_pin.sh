@@ -2,11 +2,14 @@
 # Checks that every place naming the Rust toolchain agrees with rust-toolchain.toml's pinned
 # channel:
 #   - each CI workflow's dtolnay/rust-toolchain step, through its `toolchain:` input;
-#   - each Dockerfile's `FROM rust:<version>` builder image;
-#   - each such Dockerfile's `ENV RUSTUP_TOOLCHAIN`, which must be set, so the build uses the
-#     image's toolchain rather than downloading what the toolchain file lists.
-# Run from the repository root. Exits non-zero, listing each mismatch.
+#   - each Dockerfile stage built `FROM rust:<version>`;
+#   - each such stage's `ENV RUSTUP_TOOLCHAIN`, which must be set, so the build uses the image's
+#     toolchain rather than downloading what the toolchain file lists.
+# Runs from any directory in the repository, under bash 3.2 or later and any POSIX awk. Exits
+# non-zero, listing each mismatch.
 set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
 
 channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 if [[ ! "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -21,48 +24,106 @@ fail() {
 }
 
 # Workflows: each dtolnay/rust-toolchain step must name the toolchain in its `toolchain:` input;
-# the action's own refs exist only for some versions. The awk prints "<file>:<line> <toolchain>"
-# per step, or "<file>:<line> -" when the step has no `toolchain:` input. Quotes are stripped.
-mapfile -t workflows < <(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
-while IFS= read -r line; do
-  location=${line%% *}
-  toolchain=${line#* }
-  if [[ "$toolchain" != "$channel" ]]; then
-    fail "${location}: dtolnay/rust-toolchain step uses toolchain '${toolchain}', expected '${channel}'"
-  fi
-done < <(
-  for workflow in "${workflows[@]}"; do
-    awk -v file="$workflow" '
-      function report() { if (step) print file ":" step " " (toolchain == "" ? "-" : toolchain) }
-      /uses:[[:space:]]*dtolnay\/rust-toolchain@/ { report(); step = NR; toolchain = ""; next }
-      step && /^[[:space:]]*- / { report(); step = 0 }
-      step && /^[[:space:]]*toolchain:/ { t = $2; gsub(/["\047]/, "", t); toolchain = t }
-      END { report() }
-    ' "$workflow"
-  done
-)
+# the action's own refs exist only for some versions. Prints "<file>:<line> <toolchain>" per
+# step, or "<file>:<line> -" when the step has no `toolchain:` input.
+#
+# A step's keys sit at the column of its `uses:`. The step ends at the first line indented less
+# than that (the next step's `- `, or the next job), so a `toolchain:` key elsewhere in the file
+# is never taken for the step's. Comment lines are skipped. Quotes around the value are stripped.
+scan_workflow() {
+  awk -v file="$1" '
+    function indent(line) { match(line, /^ */); return RLENGTH }
+    function report() {
+      if (step) print file ":" step " " (toolchain == "" ? "-" : toolchain)
+      step = 0
+    }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    step && indent($0) < keys { report() }
+    /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*["\047]?dtolnay\/rust-toolchain@/ {
+      report()
+      step = NR
+      toolchain = ""
+      keys = index($0, "uses:") - 1
+      next
+    }
+    step && indent($0) > keys && /^[[:space:]]*toolchain:/ {
+      t = $0
+      sub(/^[[:space:]]*toolchain:[[:space:]]*/, "", t)
+      sub(/[[:space:]]+#.*$/, "", t)
+      gsub(/["\047[:space:]]/, "", t)
+      toolchain = t
+    }
+    END { report() }
+  ' "$1"
+}
 
-# Dockerfiles: tracked files whose name contains "Dockerfile". A `FROM rust:<version>` image
-# (with or without --platform flags, any case) must use the channel, and the file must then set
-# `ENV RUSTUP_TOOLCHAIN=<channel>`.
-mapfile -t dockerfiles < <(git ls-files '*Dockerfile*')
-for dockerfile in "${dockerfiles[@]}"; do
-  uses_rust_image=0
-  while IFS= read -r image; do
-    uses_rust_image=1
-    version=${image%%[-[:space:]]*}
+# Dockerfiles: per stage. Prints "<file>:<line> <version> <rustup_toolchain>" for each stage
+# whose image is Docker Hub's rust (with or without a docker.io/ or library/ prefix), where
+# <version> is the tag cut at its first "-" or "@" ("untagged" when there is none) and
+# <rustup_toolchain> is the stage's own ENV RUSTUP_TOOLCHAIN value ("-" when unset). Keywords
+# are matched in any case; --platform and other FROM flags are skipped.
+scan_dockerfile() {
+  awk -v file="$1" '
+    function report() {
+      if (rust) print file ":" from " " version " " (toolchain == "" ? "-" : toolchain)
+      rust = 0
+    }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      split(line, word, /[[:space:]]+/)
+      keyword = toupper(word[1])
+    }
+    keyword == "FROM" {
+      report()
+      image = ""
+      for (i = 2; word[i] != ""; i++) {
+        if (word[i] !~ /^--/) { image = tolower(word[i]); break }
+      }
+      sub(/^docker\.io\//, "", image)
+      sub(/^library\//, "", image)
+      if (image == "rust" || image ~ /^rust[:@]/) {
+        rust = 1
+        from = NR
+        toolchain = ""
+        version = "untagged"
+        if (image ~ /^rust:/) {
+          version = substr(image, 6)
+          sub(/[-@].*$/, "", version)
+        }
+      }
+      next
+    }
+    rust && keyword == "ENV" {
+      rest = substr(line, 4)
+      if (match(rest, /RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?[^"\047[:space:]]+/)) {
+        value = substr(rest, RSTART, RLENGTH)
+        sub(/^RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?/, "", value)
+        toolchain = value
+      }
+    }
+    END { report() }
+  ' "$1"
+}
+
+while IFS= read -r workflow; do
+  while read -r location toolchain; do
+    if [[ "$toolchain" != "$channel" ]]; then
+      fail "${location}: dtolnay/rust-toolchain step uses toolchain '${toolchain}', expected '${channel}'"
+    fi
+  done < <(scan_workflow "$workflow")
+done < <(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
+
+while IFS= read -r dockerfile; do
+  while read -r location version toolchain; do
     if [[ "$version" != "$channel" ]]; then
-      fail "${dockerfile}: FROM rust:${version}, expected rust:${channel}"
+      fail "${location}: FROM rust:${version}, expected rust:${channel}"
     fi
-  done < <(grep -iE '^FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*rust:' "$dockerfile" \
-    | sed -E 's/^.*rust:([^[:space:]]+).*$/\1/')
-  if [[ $uses_rust_image -eq 1 ]]; then
-    pinned=$(sed -nE 's/^ENV[[:space:]]+RUSTUP_TOOLCHAIN[=[:space:]]+"?([^"[:space:]]+)"?.*$/\1/p' "$dockerfile")
-    if [[ "$pinned" != "$channel" ]]; then
-      fail "${dockerfile}: ENV RUSTUP_TOOLCHAIN is '${pinned:-unset}', expected '${channel}'"
+    if [[ "$toolchain" != "$channel" ]]; then
+      fail "${location}: this stage's ENV RUSTUP_TOOLCHAIN is '${toolchain/#-/unset}', expected '${channel}'"
     fi
-  fi
-done
+  done < <(scan_dockerfile "$dockerfile")
+done < <(git ls-files '*Dockerfile*')
 
 if [[ $status -eq 0 ]]; then
   echo "Rust toolchain pinned to ${channel} everywhere"
