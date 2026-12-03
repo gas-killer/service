@@ -370,6 +370,12 @@ pub enum OnchainValidationError {
     ValueNotBound {
         value: U256,
     },
+    /// A zero-value task for a target that doesn't report the v0.2.0 interface: its SDK predates
+    /// v0.2.0, so the router can't settle it.
+    TargetSdkPredatesV020,
+    /// The target answers `true` to `supportsInterface(0xffffffff)`, which ERC-165 reserves as
+    /// never supported, so its `true` for the v0.2.0 interface proves nothing.
+    InterfaceCatchAll,
     RpcError(String),
 }
 
@@ -401,6 +407,14 @@ impl fmt::Display for OnchainValidationError {
                 f,
                 "value is {value} wei, but target_address does not report the Gas Killer SDK v0.2.0 interface, which a task carrying value requires: only a v0.2.0 target binds msg.value into the digest operators sign; upgrade the target's SDK or send the call with no value"
             ),
+            Self::TargetSdkPredatesV020 => write!(
+                f,
+                "target_address does not report the Gas Killer SDK v0.2.0 interface ({GAS_KILLER_INTERFACE_ID}): its SDK predates v0.2.0, which the router requires to settle a task; upgrade the target's SDK"
+            ),
+            Self::InterfaceCatchAll => write!(
+                f,
+                "target_address answers true to supportsInterface(0xffffffff), which ERC-165 reserves as never supported, so its answer for the Gas Killer SDK v0.2.0 interface can't be trusted; its supportsInterface (or fallback) must return false for unsupported interface ids"
+            ),
             Self::RpcError(msg) => write!(f, "RPC error during onchain validation: {msg}"),
         }
     }
@@ -426,7 +440,9 @@ impl From<OnchainValidationError> for ApiError {
             OnchainValidationError::TargetNotDeployedAtBlock { .. } => {
                 (StatusCode::BAD_REQUEST, ErrorCode::TargetNotDeployed)
             }
-            OnchainValidationError::ValueNotBound { .. } => {
+            OnchainValidationError::ValueNotBound { .. }
+            | OnchainValidationError::TargetSdkPredatesV020
+            | OnchainValidationError::InterfaceCatchAll => {
                 (StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest)
             }
             OnchainValidationError::RpcError(_) => {
@@ -554,26 +570,19 @@ async fn validate_onchain<P: Provider + Clone>(
         });
     }
 
-    // Operators sign a digest that binds the task's value, and only an SDK that binds it too
-    // accepts that signature. A target built from an older SDK hashes every task as zero-value:
-    // it would reject the round, and it is the kind of target that credits a deposit whether or
-    // not the ETH arrives. Every target reporting the v0.2.0 interface binds the value (and the
-    // chain id), so the check is that interface. It is a call rather than a bytecode scan so a
-    // proxied target answers through its implementation. A zero-value task for an older target
-    // is refused later, by the executor's interface check.
-    if !body.value.is_zero() {
-        let sdk = GasKillerSDK::new(body.target_address, provider.clone());
-        // A revert is the node answering, so it counts as a healthy call.
-        let answered = match sdk.supportsInterface(GAS_KILLER_INTERFACE_ID).call().await {
-            Ok(supported) => Ok(supported),
-            Err(err) if answered_without_support(&err) => Ok(false),
-            Err(err) => Err(err),
-        };
-        let binds_value = record_rpc(health, chain_id, answered)
-            .map_err(|e| OnchainValidationError::RpcError(e.to_string()))?;
-        if !binds_value {
+    // The router settles only targets reporting the v0.2.0 interface: their digest binds the
+    // chain id and the task's value. An older SDK can't settle any task, so every task is checked
+    // here rather than after the operators have traced and signed it. A valued task gets its own
+    // error, since an older SDK hashes every task as zero-value and is the kind of target that
+    // credits a deposit whether or not the ETH arrives. The check is a call rather than a bytecode
+    // scan so a proxied target answers through its implementation.
+    match probe_v0_2_0_interface(provider, health, chain_id, body.target_address).await? {
+        InterfaceProbe::Supported => {}
+        InterfaceProbe::Unsupported if !body.value.is_zero() => {
             return Err(OnchainValidationError::ValueNotBound { value: body.value });
         }
+        InterfaceProbe::Unsupported => return Err(OnchainValidationError::TargetSdkPredatesV020),
+        InterfaceProbe::CatchAll => return Err(OnchainValidationError::InterfaceCatchAll),
     }
 
     // Only validate the transition index if explicitly provided.
@@ -599,6 +608,52 @@ async fn validate_onchain<P: Provider + Clone>(
     }
 
     Ok(())
+}
+
+/// What a target's ERC-165 answers say about the Gas Killer SDK v0.2.0 interface.
+#[derive(Debug, PartialEq, Eq)]
+enum InterfaceProbe {
+    Supported,
+    Unsupported,
+    /// It claims the interface, but also claims `0xffffffff`, so the claim means nothing.
+    CatchAll,
+}
+
+/// ERC-165's reserved interface id, which a compliant `supportsInterface` must answer `false`.
+const INVALID_INTERFACE_ID: alloy_primitives::FixedBytes<4> =
+    alloy_primitives::FixedBytes([0xff, 0xff, 0xff, 0xff]);
+
+/// Asks `target` whether it supports the v0.2.0 interface, following ERC-165's detection rule: a
+/// `true` counts only if `supportsInterface(0xffffffff)` is `false`, so a contract whose
+/// `supportsInterface` or fallback answers `true` to everything doesn't pass (#545). The second
+/// call is made only when the first answers `true`.
+async fn probe_v0_2_0_interface<P: Provider + Clone>(
+    provider: &P,
+    health: Option<&RpcHealth>,
+    chain: ChainRole,
+    target: Address,
+) -> Result<InterfaceProbe, OnchainValidationError> {
+    let sdk = GasKillerSDK::new(target, provider.clone());
+    let supports = |id| {
+        let call = sdk.supportsInterface(id);
+        async move {
+            // A revert is the node answering, so it counts as a healthy call.
+            let answered = match call.call().await {
+                Ok(supported) => Ok(supported),
+                Err(err) if answered_without_support(&err) => Ok(false),
+                Err(err) => Err(err),
+            };
+            record_rpc(health, chain, answered)
+                .map_err(|e| OnchainValidationError::RpcError(e.to_string()))
+        }
+    };
+    if !supports(GAS_KILLER_INTERFACE_ID).await? {
+        return Ok(InterfaceProbe::Unsupported);
+    }
+    if supports(INVALID_INTERFACE_ID).await? {
+        return Ok(InterfaceProbe::CatchAll);
+    }
+    Ok(InterfaceProbe::Supported)
 }
 
 /// Whether a failed `supportsInterface` call shows the target lacks the interface, as opposed to
@@ -4389,7 +4444,9 @@ mod tests {
     //   1. eth_getCode        (detect_contract_chain, at latest)
     //   2. eth_blockNumber    (block-height check)
     //   3. eth_getCode        (target code at the requested block_height)
-    //   4. eth_call           (stateTransitionCount view call)
+    //   4. eth_call           (supportsInterface(v0.2.0), then supportsInterface(0xffffffff)
+    //                          when the first answers true)
+    //   5. eth_call           (stateTransitionCount view call)
 
     mod onchain {
         use super::*;
@@ -4428,6 +4485,16 @@ mod tests {
 
         fn push_block_number(asserter: &Asserter, n: u64) {
             asserter.push_success(&U64::from(n));
+        }
+
+        fn push_supports(asserter: &Asserter, supported: bool) {
+            asserter.push_success(&Bytes::from(supported.abi_encode()));
+        }
+
+        /// A compliant v0.2.0 target: `true` for its interface, `false` for `0xffffffff`.
+        fn push_v0_2_0_interface(asserter: &Asserter) {
+            push_supports(asserter, true);
+            push_supports(asserter, false);
         }
 
         fn push_state_transition_count(asserter: &Asserter, count: u64) {
@@ -4529,6 +4596,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, head);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             push_state_transition_count(&asserter, 5); // matches transition_index → passes
 
             let mut providers = HashMap::new();
@@ -4629,7 +4697,7 @@ mod tests {
         /// A value-bearing task is accepted for a target that reports the v0.2.0 interface.
         #[tokio::test]
         async fn a_valued_task_is_accepted_for_a_value_bound_target() {
-            let providers = valued_providers(|a| a.push_success(&Bytes::from(true.abi_encode())));
+            let providers = valued_providers(push_v0_2_0_interface);
             validate_onchain(&providers, None, &valued_body())
                 .await
                 .expect("a v0.2.0 target accepts a valued task");
@@ -4664,7 +4732,7 @@ mod tests {
         /// rather than at render, after the operators have already signed it.
         #[tokio::test]
         async fn a_valued_task_is_refused_for_a_target_without_the_v0_2_0_interface() {
-            let providers = valued_providers(|a| a.push_success(&Bytes::from(false.abi_encode())));
+            let providers = valued_providers(|a| push_supports(a, false));
             let err = validate_onchain(&providers, None, &valued_body())
                 .await
                 .unwrap_err();
@@ -4687,17 +4755,76 @@ mod tests {
             );
         }
 
-        /// A zero-value task never probes, so it works against every SDK version.
-        #[tokio::test]
-        async fn a_zero_value_task_skips_the_value_probe() {
-            let providers = valued_providers(|_| {});
-            let body = GasKillerTaskRequestBody {
+        fn zero_value_body() -> GasKillerTaskRequestBody {
+            GasKillerTaskRequestBody {
                 transition_index: None,
                 ..valid_body()
-            };
-            validate_onchain(&providers, None, &body)
+            }
+        }
+
+        /// A zero-value task for a v0.2.0 target passes the probe.
+        #[tokio::test]
+        async fn a_zero_value_task_is_accepted_for_a_v0_2_0_target() {
+            let providers = valued_providers(push_v0_2_0_interface);
+            validate_onchain(&providers, None, &zero_value_body())
                 .await
-                .expect("no probe is queued, so a probe would fail the call");
+                .expect("a v0.2.0 target accepts a zero-value task");
+        }
+
+        /// A zero-value task for an older SDK is refused at ingress too, with its own error,
+        /// rather than traced and signed only for the executor to refuse it (#544).
+        #[tokio::test]
+        async fn a_zero_value_task_is_refused_for_a_target_without_the_v0_2_0_interface() {
+            let providers = valued_providers(|a| push_supports(a, false));
+            let err = validate_onchain(&providers, None, &zero_value_body())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OnchainValidationError::TargetSdkPredatesV020),
+                "expected TargetSdkPredatesV020, got {err}"
+            );
+            let api_err = ApiError::from(err);
+            assert_eq!(api_err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(api_err.code, ErrorCode::InvalidRequest);
+            assert!(
+                api_err.message.contains("predates v0.2.0"),
+                "{}",
+                api_err.message
+            );
+        }
+
+        /// A contract answering `true` to every interface id, `0xffffffff` included, is refused
+        /// whatever the task's value, per ERC-165's detection rule (#545).
+        #[tokio::test]
+        async fn a_target_that_supports_every_interface_is_refused() {
+            for body in [zero_value_body(), valued_body()] {
+                let providers = valued_providers(|a| {
+                    push_supports(a, true);
+                    push_supports(a, true);
+                });
+                let err = validate_onchain(&providers, None, &body).await.unwrap_err();
+                assert!(
+                    matches!(err, OnchainValidationError::InterfaceCatchAll),
+                    "expected InterfaceCatchAll, got {err}"
+                );
+                assert_eq!(ApiError::from(err).code, ErrorCode::InvalidRequest);
+            }
+        }
+
+        /// A transport failure on the `0xffffffff` probe is transient too.
+        #[tokio::test]
+        async fn a_failed_catch_all_probe_is_transient() {
+            let providers = valued_providers(|a| {
+                push_supports(a, true);
+                a.push_failure_msg("connection reset");
+            });
+            let err = validate_onchain(&providers, None, &zero_value_body())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OnchainValidationError::RpcError(_)),
+                "expected RpcError, got {err}"
+            );
         }
 
         /// A provider that cannot serve state at the requested height leaves the request neither
@@ -4732,6 +4859,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100); // chain at 100, request wants 50 ✓
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             push_state_transition_count(&asserter, 10); // contract at 10, request provides 5 ✗
 
             let mut providers = HashMap::new();
@@ -4758,6 +4886,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100); // chain at 100 >= request 50 ✓
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             push_state_transition_count(&asserter, 5); // contract at 5, request at 5 ✓
 
             let mut providers = HashMap::new();
@@ -4774,6 +4903,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             push_state_transition_count(&asserter, 3); // contract at 3, request at 5 → ahead ✗
 
             let mut providers = HashMap::new();
@@ -4835,6 +4965,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             asserter.push_failure_msg("call reverted");
 
             let mut providers = HashMap::new();
@@ -4855,6 +4986,7 @@ mod tests {
             push_code_exists(&asserter);
             push_block_number(&asserter, 100);
             push_code_exists(&asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&asserter);
             // No push_state_transition_count — the mock asserter would fail if it were called.
 
             let mut providers = HashMap::new();
@@ -4877,6 +5009,7 @@ mod tests {
             push_code_exists(&l2_asserter); // L2 does
             push_block_number(&l2_asserter, 100);
             push_code_exists(&l2_asserter); // deployed at the requested block_height
+            push_v0_2_0_interface(&l2_asserter);
             push_state_transition_count(&l2_asserter, 5);
 
             let mut providers = HashMap::new();
