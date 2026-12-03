@@ -1282,6 +1282,19 @@ pub struct ListTasksQuery {
 /// `stateTransitionCount`, all served from a short-TTL cache under rapid polling. Once a payload is
 /// found stale the task is recorded `expired`, so every later poll returns immediately without a
 /// chain read.
+/// Records a ready task as expired. The poll answers `PAYLOAD_EXPIRED` either way, so a failed
+/// write is logged rather than returned: the task then stays `ready`, and the next poll repeats the
+/// freshness check.
+async fn record_expiry(store: &SqliteStore, task_id: &str, reason: &str) {
+    if let Err(e) = store.mark_task_expired(task_id, reason).await {
+        warn!(
+            task_id,
+            error = %e,
+            "failed to record a ready task's expiry; it stays ready until the next poll"
+        );
+    }
+}
+
 async fn render_or_reject_payload<P: Provider + Clone>(
     providers: &HashMap<ChainRole, P>,
     freshness: &FreshnessCache,
@@ -1366,7 +1379,7 @@ async fn render_or_reject_payload<P: Provider + Clone>(
                 block_cached,
                 "ready task's payload window passed; marking it expired"
             );
-            let _ = store.mark_task_expired(&task.id, &reason).await;
+            record_expiry(store, &task.id, &reason).await;
             return Err(ApiError::payload_expired(reason));
         }
     }
@@ -1418,7 +1431,7 @@ async fn render_or_reject_payload<P: Provider + Clone>(
             count_cached,
             "ready task's bundle is consumed on chain; marking it expired"
         );
-        let _ = store.mark_task_expired(&task.id, &reason).await;
+        record_expiry(store, &task.id, &reason).await;
         return Err(ApiError::payload_expired(reason));
     }
 

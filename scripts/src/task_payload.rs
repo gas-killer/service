@@ -46,6 +46,31 @@ pub fn submitter_key() -> Result<String, DynError> {
         .map_err(|_| "FUNDED_KEY or PRIVATE_KEY required to submit the payload".into())
 }
 
+/// Describes a non-success `GET /tasks/{id}` response. The router's error envelope gives its code and
+/// message (e.g. which freshness check expired the payload and the values it compared); any other
+/// body is quoted, truncated.
+fn status_error(task_id: &str, status_code: reqwest::StatusCode, text: &str) -> String {
+    let envelope = serde_json::from_str::<serde_json::Value>(text).ok();
+    let field = |name: &str| {
+        envelope
+            .as_ref()
+            .and_then(|b| b.get("error"))
+            .and_then(|e| e.get(name))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    match (field("code"), field("message")) {
+        (Some(code), message) => format!(
+            "Task {task_id} status query returned {status_code} ({code}): {}",
+            message.as_deref().unwrap_or("no message")
+        ),
+        (None, _) => {
+            let snippet: String = text.chars().take(200).collect();
+            format!("Task {task_id} status query returned {status_code}: {snippet}")
+        }
+    }
+}
+
 /// Polls `GET /tasks/{id}` until the task is `ready` and returns its rendered payload.
 ///
 /// A `ready` response carries the transaction request the user submits as-is. A `failed`/`expired`
@@ -73,30 +98,19 @@ pub async fn wait_for_ready_payload(
             .await
             .map_err(|e| format!("Failed to poll task {}: {}", task_id, e))?;
         let status_code = resp.status();
-        let body: serde_json::Value = resp
-            .json()
+        let text = resp
+            .text()
             .await
-            .map_err(|e| format!("Failed to parse task {} response: {}", task_id, e))?;
+            .map_err(|e| format!("Failed to read task {} response: {}", task_id, e))?;
 
         // A non-success status (e.g. 409 PAYLOAD_EXPIRED) carries an error envelope, not a task.
+        // Checked before parsing, so a non-JSON error body (e.g. a proxy's 502 page) still reports
+        // the status.
         if !status_code.is_success() {
-            let code = body
-                .get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("UNKNOWN");
-            // The message carries the router's reason, e.g. which freshness check expired the
-            // payload and the values it compared.
-            let message = body
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .unwrap_or("no message");
-            return Err(format!(
-                "Task {task_id} status query returned {status_code} ({code}): {message}"
-            )
-            .into());
+            return Err(status_error(task_id, status_code, &text).into());
         }
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Failed to parse task {} response: {}", task_id, e))?;
 
         let task_status = body
             .get("status")
@@ -205,6 +219,31 @@ pub async fn submit_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_error_quotes_the_routers_code_and_message() {
+        let body = r#"{"error":{"code":"PAYLOAD_EXPIRED","message":"bundle consumed: on-chain transition index is 3, payload targets 2; re-request"}}"#;
+        let msg = status_error("t1", reqwest::StatusCode::CONFLICT, body);
+        assert_eq!(
+            msg,
+            "Task t1 status query returned 409 Conflict (PAYLOAD_EXPIRED): bundle consumed: on-chain \
+             transition index is 3, payload targets 2; re-request"
+        );
+    }
+
+    /// A non-JSON error body, such as a proxy's 502 page, still reports the status.
+    #[test]
+    fn status_error_quotes_a_non_json_body() {
+        let msg = status_error(
+            "t1",
+            reqwest::StatusCode::BAD_GATEWAY,
+            "<html>bad gateway</html>",
+        );
+        assert_eq!(
+            msg,
+            "Task t1 status query returned 502 Bad Gateway: <html>bad gateway</html>"
+        );
+    }
 
     #[test]
     fn status_url_from_router_root() {
