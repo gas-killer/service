@@ -3,8 +3,10 @@
 # Fetches and builds the public gas-killer/example-contracts library so the `deploy_example`
 # binary has Foundry artifacts to deploy from.
 #
-# Idempotent: clones on the first run, then fetches and re-checks-out the pinned revision on
-# every later run. The checkout is gitignored — it is a build input, not part of this repo.
+# Idempotent: clones on the first run, then re-checks-out the pinned revision on every later run.
+# A later run fetches only when it needs to: a full commit SHA already in the checkout is used as
+# is, with no network, while a branch or tag is always fetched since it can move. The checkout is
+# gitignored — it is a build input, not part of this repo.
 #
 # EXAMPLES_REF pins a commit rather than a branch so a rebuild is reproducible. Override it
 # with a branch name to track upstream:
@@ -73,7 +75,7 @@ echo "🔖 checking out $EXAMPLES_REF"
 # A pinned SHA already in the checkout (a CI cache hit, or a second local run) needs no network:
 # skipping the fetch keeps a warm checkout from failing on an unreachable remote. A branch or tag
 # can move, so it is always fetched.
-if [[ "$EXAMPLES_REF" =~ ^[0-9a-f]{40}$ ]] \
+if [[ "${EXAMPLES_REF,,}" =~ ^[0-9a-f]{40}$ ]] \
   && git -C "$EXAMPLES_DIR" cat-file -e "${EXAMPLES_REF}^{commit}" 2>/dev/null; then
   echo "   already present; skipping the fetch"
 else
