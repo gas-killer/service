@@ -118,6 +118,15 @@ fn tree_valid_until(reference: u64, buffer: u64, min_stale_measure: u64, expiry_
     stale_valid_until(reference, buffer, min_stale_measure).min(expiry_block)
 }
 
+/// How long the executor reuses a target's ERC-165 answer. It bounds both ways a proxied target's
+/// upgrade can go stale: an upgrade into the v0.2.0 interface is refused for at most this long, and
+/// an upgrade out of it is still routed, and its settlement reverts, for at most this long. Rounds
+/// in between skip the `supportsInterface` RPC.
+pub const INTERFACE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Each `(chain_id, target)`'s ERC-165 answer and when it was read.
+type InterfaceCache = HashMap<(u64, Address), (bool, Instant)>;
+
 /// Handler for executing verifyAndUpdate transactions with multi-chain support
 #[derive(Clone)]
 pub struct GasKillerHandler<P> {
@@ -128,9 +137,13 @@ pub struct GasKillerHandler<P> {
     /// carried in task data, without re-querying `eth_chainId`.
     chain_roles: HashMap<u64, ChainRole>,
     metrics: Option<Arc<MetricsCollector>>,
-    /// Memoizes ERC-165 GasKiller interface support per target address. A deployed
-    /// contract's supported interfaces are immutable, so entries never expire.
-    interface_cache: Arc<RwLock<HashMap<Address, bool>>>,
+    /// Each `(chain_id, target)`'s answer to the Gas Killer ERC-165 interface, with when it was
+    /// read. Keyed by chain because the same address can run different SDK versions on different
+    /// chains. Entries expire after `interface_cache_ttl`, since a proxied target can be upgraded
+    /// into or out of the interface.
+    interface_cache: Arc<RwLock<InterfaceCache>>,
+    /// How long an `interface_cache` answer is reused. [`INTERFACE_CACHE_TTL`] unless overridden.
+    interface_cache_ttl: Duration,
     /// Optional override (seconds) for the verifyAndUpdate receipt-wait timeout,
     /// applied to every chain. When unset, per-chain defaults apply. Sourced from
     /// `EXECUTOR_RECEIPT_TIMEOUT_SECS`.
@@ -154,6 +167,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             chain_roles: HashMap::new(),
             metrics: None,
             interface_cache: Arc::new(RwLock::new(HashMap::new())),
+            interface_cache_ttl: INTERFACE_CACHE_TTL,
             receipt_timeout_override: None,
             store: None,
             payload_block_buffer: gas_killer_common::DEFAULT_PAYLOAD_BLOCK_BUFFER,
@@ -167,6 +181,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             chain_roles: HashMap::new(),
             metrics: None,
             interface_cache: Arc::new(RwLock::new(HashMap::new())),
+            interface_cache_ttl: INTERFACE_CACHE_TTL,
             receipt_timeout_override: None,
             store: None,
             payload_block_buffer: gas_killer_common::DEFAULT_PAYLOAD_BLOCK_BUFFER,
@@ -203,6 +218,13 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
     /// (`reference_block_number + buffer`).
     pub fn with_payload_block_buffer(mut self, buffer: u64) -> Self {
         self.payload_block_buffer = buffer;
+        self
+    }
+
+    /// Overrides [`INTERFACE_CACHE_TTL`], so tests can expire answers immediately.
+    #[cfg(test)]
+    fn with_interface_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.interface_cache_ttl = ttl;
         self
     }
 
@@ -274,16 +296,21 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         }
     }
 
-    /// Resolves whether `target_addr` implements the Gas Killer ERC-165 interface,
-    /// memoizing the result per address. Interface support is immutable for a
-    /// deployed contract, so the first lookup is reused on every later round and
-    /// the per-round `supportsInterface` RPC collapses to a hashmap read.
+    /// Resolves whether `target_addr` on `chain_id` implements the Gas Killer ERC-165 interface.
+    ///
+    /// The answer, "yes" or "no", is reused per `(chain_id, target)` for `interface_cache_ttl`
+    /// (see [`INTERFACE_CACHE_TTL`]), then asked again, so a proxied target's upgrade is picked up
+    /// without a router restart.
     async fn supports_gas_killer_interface(
         &self,
         provider: P,
+        chain_id: u64,
         target_addr: Address,
     ) -> Result<bool> {
-        if let Some(supported) = self.interface_cache.read().await.get(&target_addr).copied() {
+        let key = (chain_id, target_addr);
+        if let Some(&(supported, read_at)) = self.interface_cache.read().await.get(&key)
+            && read_at.elapsed() < self.interface_cache_ttl
+        {
             return Ok(supported);
         }
 
@@ -303,7 +330,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
         self.interface_cache
             .write()
             .await
-            .insert(target_addr, supported);
+            .insert(key, (supported, Instant::now()));
         Ok(supported)
     }
 
@@ -342,7 +369,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
 
         // The payload-hash preflight and the ERC-165 interface check are
         // independent, so run them concurrently. Once the interface result is
-        // cached the second future collapses to a hashmap read.
+        // cached the second future collapses to a set lookup.
         let metrics = self.metrics.clone();
         let (expected_hash, supports_result) = tokio::join!(
             async {
@@ -356,7 +383,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 }
                 expected_hash
             },
-            self.supports_gas_killer_interface(provider.clone(), target_addr),
+            self.supports_gas_killer_interface(provider.clone(), chain_id, target_addr),
         );
 
         // Confirm the locally computed payload hash matches the quorum's signed hash.
@@ -543,8 +570,9 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
     /// entirely and emit `ForcedMutation`.
     ///
     /// Both reads happen per render. The registry address looks memoizable per target the way
-    /// [`Self::interface_cache`] memoizes ERC-165 support, but the two differ: a contract's
-    /// supported interfaces are immutable, whereas `GasKillerSDK` keeps its registry in
+    /// [`Self::interface_cache`] memoizes ERC-165 support, but the two differ: that cache expires
+    /// after [`INTERFACE_CACHE_TTL`], and a stale answer there fails closed (an older SDK reverts on
+    /// the v0.2.0 digest), whereas `GasKillerSDK` keeps its registry in
     /// storage behind an `internal` setter, so a target is free to expose an owner-gated path that
     /// re-points it. A memoized address would survive that for the lifetime of the process and read
     /// the horizon off a registry the target no longer uses — failing open, and silently. Rendering
@@ -759,7 +787,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
             .clone();
         let contracts: BTreeSet<Address> = tree.frames.iter().map(|f| f.target).collect();
         let preflight = self
-            .preflight_tree(&provider, task.target_address, &contracts)
+            .preflight_tree(&provider, chain_id, task.target_address, &contracts)
             .await?;
 
         let reference_block_number = current_block_number.saturating_sub(1);
@@ -862,6 +890,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
     async fn preflight_tree(
         &self,
         provider: &P,
+        chain_id: u64,
         root: Address,
         contracts: &BTreeSet<Address>,
     ) -> Result<TreePreflight> {
@@ -885,7 +914,7 @@ impl<P: Provider<Ethereum> + Clone + Send + Sync + 'static> GasKillerHandler<P> 
                 );
             }
             if !self
-                .supports_gas_killer_interface(provider.clone(), contract)
+                .supports_gas_killer_interface(provider.clone(), chain_id, contract)
                 .await?
             {
                 bail!(
@@ -1102,20 +1131,22 @@ mod tests {
         let target = Address::from([0x11u8; 20]);
 
         let first = handler
-            .supports_gas_killer_interface(provider.clone(), target)
+            .supports_gas_killer_interface(provider.clone(), 1, target)
             .await
             .expect("first lookup should resolve over RPC");
         assert!(first);
 
         let second = handler
-            .supports_gas_killer_interface(provider.clone(), target)
+            .supports_gas_killer_interface(provider.clone(), 1, target)
             .await
             .expect("second lookup should be served from cache");
         assert!(second);
     }
 
+    /// A "no" is reused within the TTL like a "yes", so a target without the interface costs one
+    /// RPC per TTL rather than one per round.
     #[tokio::test]
-    async fn test_supports_interface_caches_unsupported_result() {
+    async fn test_supports_interface_caches_unsupported_result_within_ttl() {
         let asserter = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
         push_supports_interface(&asserter, false);
@@ -1123,57 +1154,83 @@ mod tests {
         let handler = GasKillerHandler::new(1, provider.clone());
         let target = Address::from([0x22u8; 20]);
 
-        // A `false` result is immutable too, so it is cached and reused without a
-        // second RPC.
-        assert!(
-            !handler
-                .supports_gas_killer_interface(provider.clone(), target)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !handler
-                .supports_gas_killer_interface(provider.clone(), target)
-                .await
-                .unwrap()
-        );
+        for _ in 0..2 {
+            assert!(
+                !handler
+                    .supports_gas_killer_interface(provider.clone(), 1, target)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    /// Once an answer expires it is asked again, so a proxied target's upgrade into the interface,
+    /// or out of it, is picked up without a router restart.
+    #[tokio::test]
+    async fn test_supports_interface_rechecks_after_ttl() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        push_supports_interface(&asserter, false);
+        push_supports_interface(&asserter, true);
+        push_supports_interface(&asserter, false);
+
+        let handler =
+            GasKillerHandler::new(1, provider.clone()).with_interface_cache_ttl(Duration::ZERO);
+        let target = Address::from([0x55u8; 20]);
+
+        for expected in [false, true, false] {
+            assert_eq!(
+                handler
+                    .supports_gas_killer_interface(provider.clone(), 1, target)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_supports_interface_caches_per_address() {
+    async fn test_supports_interface_caches_per_chain_and_address() {
         let asserter = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
-        // Two distinct addresses each require their own RPC; queue one response
-        // per address, ordered to match the call sequence below.
+        // One response per distinct (chain, address), in call order.
+        push_supports_interface(&asserter, true);
         push_supports_interface(&asserter, true);
         push_supports_interface(&asserter, false);
 
         let handler = GasKillerHandler::new(1, provider.clone());
-        let supported_addr = Address::from([0x33u8; 20]);
-        let unsupported_addr = Address::from([0x44u8; 20]);
+        let a = Address::from([0x33u8; 20]);
+        let b = Address::from([0x44u8; 20]);
 
         assert!(
             handler
-                .supports_gas_killer_interface(provider.clone(), supported_addr)
+                .supports_gas_killer_interface(provider.clone(), 1, a)
                 .await
                 .unwrap()
         );
-        assert!(
-            !handler
-                .supports_gas_killer_interface(provider.clone(), unsupported_addr)
-                .await
-                .unwrap()
-        );
-        // Both addresses are now cached, so neither repeat lookup issues an RPC.
         assert!(
             handler
-                .supports_gas_killer_interface(provider.clone(), supported_addr)
+                .supports_gas_killer_interface(provider.clone(), 1, b)
+                .await
+                .unwrap()
+        );
+        // The same address on another chain can run another SDK version: L1's "yes" isn't reused.
+        assert!(
+            !handler
+                .supports_gas_killer_interface(provider.clone(), 10, a)
+                .await
+                .unwrap()
+        );
+        // Both chain-1 answers are cached, so neither repeat lookup issues an RPC.
+        assert!(
+            handler
+                .supports_gas_killer_interface(provider.clone(), 1, a)
                 .await
                 .unwrap()
         );
         assert!(
-            !handler
-                .supports_gas_killer_interface(provider.clone(), unsupported_addr)
+            handler
+                .supports_gas_killer_interface(provider.clone(), 1, b)
                 .await
                 .unwrap()
         );
