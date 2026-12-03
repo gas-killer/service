@@ -31,8 +31,8 @@ pub mod validator {
 }
 
 // Re-export main types for easy access
-pub use commonware_avs_router::executor::ExecutionResult;
 pub use error::{ApiError, ApiErrorBody, ApiErrorEnvelope, ApiJson, ErrorCode};
+pub use executor::ExecutionResult;
 pub use executor::GasKillerHandler;
 pub use gas_killer_common::GasKillerTaskData;
 pub use gas_killer_common::GasKillerValidator;
