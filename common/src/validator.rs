@@ -1528,21 +1528,29 @@ mod tests {
     /// warning: only a confirmed chain id mismatch stops startup.
     #[tokio::test]
     async fn the_sim_endpoint_check_skips_what_it_cannot_read() {
-        let (l1, l2) = (Asserter::new(), Asserter::new());
-        push_chain_id(&l1, 1);
-        let mut validator = two_chain_validator(&l1, &l2);
-        // L1's simulation endpoint drops every connection unanswered.
-        validator
-            .sim_rpc_urls
-            .insert(ChainRole::L1, unanswering_url().await);
-        // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed L2_HTTP_RPC).
-        Arc::get_mut(&mut validator.providers)
-            .unwrap()
-            .remove(&ChainRole::L2);
-        validator
-            .sim_rpc_urls
-            .insert(ChainRole::L2, unanswering_url().await);
-        validator.check_sim_endpoints().await.unwrap();
+        // L1's simulation endpoint, once per way of being unreachable: a server that drops every
+        // connection unanswered, and a refused connection. Port 0 can't be connected to, so the
+        // refusal is immediate and no other test's server can ever hold that port.
+        for l1_sim_url in [unanswering_url().await, "http://127.0.0.1:0".to_string()] {
+            let (l1, l2) = (Asserter::new(), Asserter::new());
+            push_chain_id(&l1, 1);
+            let mut validator = two_chain_validator(&l1, &l2);
+            validator
+                .sim_rpc_urls
+                .insert(ChainRole::L1, l1_sim_url.clone());
+            // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed
+            // L2_HTTP_RPC).
+            Arc::get_mut(&mut validator.providers)
+                .unwrap()
+                .remove(&ChainRole::L2);
+            validator
+                .sim_rpc_urls
+                .insert(ChainRole::L2, unanswering_url().await);
+            validator
+                .check_sim_endpoints()
+                .await
+                .unwrap_or_else(|e| panic!("{l1_sim_url}: {e}"));
+        }
     }
 
     /// A local URL whose server drops every connection without answering. The listener stays
@@ -1576,9 +1584,9 @@ mod tests {
                         break;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf);
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text[..end]
+                    // Located in the raw bytes, so `end` is a byte offset into `buf`.
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&buf[..end])
                             .lines()
                             .find_map(|line| {
                                 let (name, value) = line.split_once(':')?;
