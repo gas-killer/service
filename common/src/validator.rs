@@ -144,6 +144,10 @@ pub(crate) fn deterministic(reason: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(DeterministicFailure::new(reason))
 }
 
+/// How long [`GasKillerValidator::check_sim_endpoints`] waits for each chain's two `eth_chainId`
+/// reads before skipping the check for that chain.
+const SIM_ENDPOINT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Label set scoping a counter to a [`ValidationErrorClass`], rendered as `class="infra"`.
 type ValidationErrorLabels = [(&'static str, String); 1];
 
@@ -673,24 +677,42 @@ impl GasKillerValidator {
     /// on the simulation endpoint, so one pointed at another network would sign a digest for this
     /// chain over that network's state. An Anvil fork without `--chain-id` reports its upstream's
     /// id, so a fork of the chain passes. Call once at startup.
+    ///
+    /// Only a confirmed mismatch is an error. An endpoint that can't be read within
+    /// [`SIM_ENDPOINT_CHECK_TIMEOUT`] (say, a simulation fork still starting) is logged and
+    /// skipped, as is a chain with no usable chain RPC, so a brief outage doesn't stop startup.
     pub async fn check_sim_endpoints(&self) -> Result<()> {
         for (&role, sim_url) in &self.sim_rpc_urls {
-            if self.chain_rpc_urls.get(&role) == Some(sim_url) {
+            if self.chain_rpc_urls.get(&role) == Some(sim_url)
+                || !self.providers.contains_key(&role)
+            {
                 continue;
             }
-            let chain_id = self.get_chain_id_for(role).await?;
-            let url = sim_url
-                .parse()
-                .map_err(|e| anyhow::anyhow!("simulation endpoint for {role} is not a URL: {e}"))?;
-            let sim_chain_id = alloy_provider::ProviderBuilder::new()
-                .connect_http(url)
-                .get_chain_id()
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to fetch the {role} simulation endpoint's chain ID: {e}"
-                    )
-                })?;
+            let sim_chain_id = async {
+                let url = sim_url
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("not a URL: {e}"))?;
+                alloy_provider::ProviderBuilder::new()
+                    .connect_http(url)
+                    .get_chain_id()
+                    .await
+                    .map_err(anyhow::Error::from)
+            };
+            let read = tokio::time::timeout(SIM_ENDPOINT_CHECK_TIMEOUT, async {
+                tokio::try_join!(self.get_chain_id_for(role), sim_chain_id)
+            })
+            .await;
+            let (chain_id, sim_chain_id) = match read {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(e)) => {
+                    warn!(chain = %role, error = %e, "couldn't check the simulation endpoint's chain id; skipping");
+                    continue;
+                }
+                Err(_) => {
+                    warn!(chain = %role, "timed out checking the simulation endpoint's chain id; skipping");
+                    continue;
+                }
+            };
             if sim_chain_id != chain_id {
                 anyhow::bail!(
                     "the {role} simulation endpoint reports chain id {sim_chain_id}, but the {role} \
@@ -1087,10 +1109,10 @@ impl GasKillerValidator {
     /// from where the target happens to have code.
     ///
     /// The digest binds `task.chain_id`, so the trace must run on that chain: the configured chain
-    /// whose `eth_chainId` it is. The target must have code there at `task.block_height`. Both
-    /// refusals are deterministic, so every honest node declines alike:
+    /// whose `eth_chainId` it is. The target must have code there. Both refusals are
+    /// deterministic, so every honest node declines alike:
     /// - the announced chain is none this node serves;
-    /// - the target has no code on it at that height.
+    /// - the target has no code on it.
     ///
     /// A failed RPC read is an infra error, retried like any other. Matching by id also means a
     /// target deployed at the same address on L1 and L2 is traced on the chain the task names.
@@ -1105,21 +1127,22 @@ impl GasKillerValidator {
                 served.push(format!("{role} (chain id {chain_id})"));
                 continue;
             }
+            // Read at latest, not at `task.block_height`: the chain RPC may be a pruned node that no
+            // longer holds that block's state, while the trace runs on the simulation endpoint.
+            // Ingress already refuses a target with no code at the task's height.
             let code = provider
                 .get_code_at(task.target_address)
-                .number(task.block_height)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
-                        "eth_getCode for {} on {role} at block {} failed: {e}",
-                        task.target_address,
-                        task.block_height
+                        "eth_getCode for {} on {role} failed: {e}",
+                        task.target_address
                     )
                 })?;
             if code.is_empty() {
                 return Err(deterministic(format!(
-                    "target {} has no code on {role} (chain id {chain_id}) at block {}",
-                    task.target_address, task.block_height
+                    "target {} has no code on {role} (chain id {chain_id})",
+                    task.target_address
                 )));
             }
             return Ok(role);
@@ -1489,6 +1512,77 @@ mod tests {
                 ChainRole::L1
             );
         }
+    }
+
+    /// An endpoint that can't be reached, and a chain with no usable chain RPC, are skipped with a
+    /// warning: only a confirmed chain id mismatch stops startup.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_skips_what_it_cannot_read() {
+        let mut validator = GasKillerValidator::with_rpc_url("http://127.0.0.1:1/unreachable");
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, "http://127.0.0.1:2/unreachable-sim".into());
+        // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed L2_HTTP_RPC).
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L2, "http://127.0.0.1:3/unreachable-sim".into());
+        validator.check_sim_endpoints().await.unwrap();
+    }
+
+    /// Serves `eth_chainId` = `chain_id` over HTTP on a local port, for one connection per request.
+    async fn serve_chain_id(chain_id: u64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let id = request
+                    .split("\"id\":")
+                    .nth(1)
+                    .and_then(|rest| rest.split([',', '}']).next())
+                    .unwrap_or("0")
+                    .trim()
+                    .to_string();
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"0x{chain_id:x}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// A simulation endpoint on another network than its chain RPC stops startup.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_refuses_a_mismatched_chain_id() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        let mut validator = two_chain_validator(&l1, &l2);
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, serve_chain_id(5).await);
+
+        let error = validator.check_sim_endpoints().await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("reports chain id 5"), "{message}");
+    }
+
+    /// A simulation endpoint reporting its chain RPC's id (an Anvil fork, say) passes.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_accepts_a_matching_chain_id() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        let mut validator = two_chain_validator(&l1, &l2);
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, serve_chain_id(1).await);
+
+        validator.check_sim_endpoints().await.unwrap();
     }
 
     #[tokio::test]
