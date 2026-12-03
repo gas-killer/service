@@ -124,6 +124,9 @@ fn tree_valid_until(reference: u64, buffer: u64, min_stale_measure: u64, expiry_
 /// in between skip the `supportsInterface` RPC.
 pub const INTERFACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Each `(chain_id, target)`'s ERC-165 answer and when it was read.
+type InterfaceCache = HashMap<(u64, Address), (bool, Instant)>;
+
 /// Handler for executing verifyAndUpdate transactions with multi-chain support
 #[derive(Clone)]
 pub struct GasKillerHandler<P> {
@@ -138,7 +141,7 @@ pub struct GasKillerHandler<P> {
     /// read. Keyed by chain because the same address can run different SDK versions on different
     /// chains. Entries expire after `interface_cache_ttl`, since a proxied target can be upgraded
     /// into or out of the interface.
-    interface_cache: Arc<RwLock<HashMap<(u64, Address), (bool, Instant)>>>,
+    interface_cache: Arc<RwLock<InterfaceCache>>,
     /// How long an `interface_cache` answer is reused. [`INTERFACE_CACHE_TTL`] unless overridden.
     interface_cache_ttl: Duration,
     /// Optional override (seconds) for the verifyAndUpdate receipt-wait timeout,
