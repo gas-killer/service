@@ -370,8 +370,8 @@ pub enum OnchainValidationError {
     ValueNotBound {
         value: U256,
     },
-    /// A zero-value task for a target that doesn't report the v0.2.0 interface: its SDK predates
-    /// v0.2.0, so the router can't settle it.
+    /// A zero-value task for a target that doesn't report the v0.2.0 interface: an SDK that predates
+    /// v0.2.0, or not a Gas Killer target at all. Either way the router can't settle it.
     TargetSdkPredatesV020,
     /// The target doesn't answer `supportsInterface(0xffffffff)` with `false`, as ERC-165 requires
     /// (it answers `true`, reverts, or returns a non-`bool`), so its `true` for the v0.2.0
@@ -410,7 +410,7 @@ impl fmt::Display for OnchainValidationError {
             ),
             Self::TargetSdkPredatesV020 => write!(
                 f,
-                "target_address does not report the Gas Killer SDK v0.2.0 interface ({GAS_KILLER_INTERFACE_ID}): its SDK predates v0.2.0, which the router requires to settle a task; upgrade the target's SDK"
+                "target_address does not report the Gas Killer SDK v0.2.0 interface ({GAS_KILLER_INTERFACE_ID}), which the router requires to settle a task: it is either a Gas Killer target whose SDK predates v0.2.0 (upgrade its SDK) or not a Gas Killer target at all (check target_address)"
             ),
             Self::InterfaceCatchAll => write!(
                 f,
