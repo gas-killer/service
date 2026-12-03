@@ -85,9 +85,17 @@ pub async fn wait_for_ready_payload(
                 .and_then(|e| e.get("code"))
                 .and_then(|c| c.as_str())
                 .unwrap_or("UNKNOWN");
-            return Err(
-                format!("Task {task_id} status query returned {status_code} ({code})").into(),
-            );
+            // The message carries the router's reason, e.g. which freshness check expired the
+            // payload and the values it compared.
+            let message = body
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("no message");
+            return Err(format!(
+                "Task {task_id} status query returned {status_code} ({code}): {message}"
+            )
+            .into());
         }
 
         let task_status = body

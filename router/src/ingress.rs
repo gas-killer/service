@@ -1344,19 +1344,27 @@ async fn render_or_reject_payload<P: Provider + Clone>(
     // the target executes on L2. Comparing against the target chain's height would falsely expire
     // every L2 payload. If no L1 provider is configured, skip the window check.
     if let Some(l1_provider) = providers.get(&ChainRole::L1) {
-        let current_block = match freshness.cached_block_number(ChainRole::L1) {
-            Some(block) => block,
+        let (current_block, block_cached) = match freshness.cached_block_number(ChainRole::L1) {
+            Some(block) => (block, true),
             None => {
                 let block = record_rpc(health, ChainRole::L1, l1_provider.get_block_number().await)
                     .map_err(|e| ApiError::from(OnchainValidationError::RpcError(e.to_string())))?;
                 freshness.store_block_number(ChainRole::L1, block);
-                block
+                (block, false)
             }
         };
         if current_block > bundle.valid_until_block {
             let reason = format!(
                 "payload valid_until_block {} passed (current block {}); re-request",
                 bundle.valid_until_block, current_block
+            );
+            info!(
+                task_id = %task.id,
+                target = %bundle.target_address,
+                valid_until_block = bundle.valid_until_block,
+                current_block,
+                block_cached,
+                "ready task's payload window passed; marking it expired"
             );
             let _ = store.mark_task_expired(&task.id, &reason).await;
             return Err(ApiError::payload_expired(reason));
@@ -1378,25 +1386,37 @@ async fn render_or_reject_payload<P: Provider + Clone>(
     let provider = providers
         .get(&role)
         .ok_or_else(|| ApiError::internal("no provider for detected chain"))?;
-    let current_count = match freshness.cached_transition_count(role, bundle.target_address) {
-        Some(count) => count,
-        None => {
-            let contract = GasKillerSDK::new(bundle.target_address, provider.clone());
-            let count = record_rpc(health, role, contract.stateTransitionCount().call().await)
-                .map_err(|e| ApiError::from(OnchainValidationError::RpcError(e.to_string())))?;
-            let count: u64 = count.try_into().map_err(|_| {
-                ApiError::from(OnchainValidationError::RpcError(
-                    "stateTransitionCount overflow".into(),
-                ))
-            })?;
-            freshness.store_transition_count(role, bundle.target_address, count);
-            count
-        }
-    };
+    let (current_count, count_cached) =
+        match freshness.cached_transition_count(role, bundle.target_address) {
+            Some(count) => (count, true),
+            None => {
+                let contract = GasKillerSDK::new(bundle.target_address, provider.clone());
+                let count = record_rpc(health, role, contract.stateTransitionCount().call().await)
+                    .map_err(|e| ApiError::from(OnchainValidationError::RpcError(e.to_string())))?;
+                let count: u64 = count.try_into().map_err(|_| {
+                    ApiError::from(OnchainValidationError::RpcError(
+                        "stateTransitionCount overflow".into(),
+                    ))
+                })?;
+                freshness.store_transition_count(role, bundle.target_address, count);
+                (count, false)
+            }
+        };
     if current_count != bundle.transition_index {
         let reason = format!(
             "bundle consumed: on-chain transition index is {current_count}, payload targets {}; re-request",
             bundle.transition_index
+        );
+        // `count_cached` tells a value read from the freshness cache apart from a fresh RPC read,
+        // which is the first thing to rule out for an unexpected "bundle consumed" (#547).
+        info!(
+            task_id = %task.id,
+            target = %bundle.target_address,
+            chain = ?role,
+            onchain_transition_count = current_count,
+            payload_transition_index = bundle.transition_index,
+            count_cached,
+            "ready task's bundle is consumed on chain; marking it expired"
         );
         let _ = store.mark_task_expired(&task.id, &reason).await;
         return Err(ApiError::payload_expired(reason));
