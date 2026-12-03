@@ -96,7 +96,9 @@ jobs:
           submodules: recursive
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1

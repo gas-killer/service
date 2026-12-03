@@ -48,8 +48,9 @@ jobs:
         run: ./scripts/check_toolchain_pin.sh
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache cargo builds

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that every place naming the Rust toolchain agrees with rust-toolchain.toml's pinned
-# channel: the CI workflows' dtolnay/rust-toolchain refs and the Dockerfiles' rust:<version>
-# builder images. Run from the repository root. Exits non-zero, listing each mismatch.
+# channel: the CI workflows' dtolnay/rust-toolchain `toolchain:` inputs and the Dockerfiles'
+# rust:<version> builder images. Run from the repository root. Exits non-zero, listing each mismatch.
 set -euo pipefail
 
 channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
@@ -11,13 +11,27 @@ if [[ ! "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 status=0
+# Each dtolnay/rust-toolchain step must name the toolchain in its `toolchain:` input; the action's
+# own refs exist only for some versions, so the ref is @master. Reports "<file>:<line> <toolchain>"
+# per step, or "<file>:<line> -" when the step has no `toolchain:` input.
 while IFS= read -r line; do
-  ref=${line##*dtolnay/rust-toolchain@}
-  if [[ "$ref" != "$channel" ]]; then
-    echo "${line%%:*}: dtolnay/rust-toolchain@${ref}, expected @${channel}" >&2
+  location=${line%% *}
+  toolchain=${line#* }
+  if [[ "$toolchain" != "$channel" ]]; then
+    echo "${location}: dtolnay/rust-toolchain step uses toolchain '${toolchain}', expected '${channel}'" >&2
     status=1
   fi
-done < <(grep -rHo 'dtolnay/rust-toolchain@[^[:space:]]*' .github/workflows)
+done < <(
+  for workflow in .github/workflows/*.yml; do
+    awk -v file="$workflow" '
+      function report() { if (step) print file ":" step " " (toolchain == "" ? "-" : toolchain) }
+      /uses: dtolnay\/rust-toolchain@/ { report(); step = NR; toolchain = ""; next }
+      step && /^[[:space:]]*- / { report(); step = 0 }
+      step && /^[[:space:]]*toolchain:/ { toolchain = $2 }
+      END { report() }
+    ' "$workflow"
+  done
+)
 
 while IFS= read -r line; do
   image=${line#*FROM rust:}

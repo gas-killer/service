@@ -3,7 +3,7 @@
 # downloaded at image-build time. Pin the -bookworm variant so the binary links against the
 # same glibc as the bookworm runtime stage below (the default rust:slim tracks Debian trixie,
 # whose newer glibc is absent on bookworm → GLIBC_2.38 not found).
-FROM rust:1.100.0-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
     pkg-config \
