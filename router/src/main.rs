@@ -292,6 +292,12 @@ fn main() {
                 .expect("HTTP_RPC environment variable must be set for gas analyzer")
                 .with_validator_metrics(Arc::clone(&validator_metrics)),
         );
+        // Refuse to start with a simulation endpoint on another network than its chain RPC: tasks
+        // are matched to a chain by the chain RPC's id but traced on the simulation endpoint.
+        validator
+            .check_sim_endpoints()
+            .await
+            .expect("simulation endpoint must report the same chain id as its chain RPC");
         {
             let spec_validator = Arc::clone(&validator);
             let prebuild_cfg = SpeculativePrebuildConfig::from_env();

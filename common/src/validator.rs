@@ -144,6 +144,10 @@ pub(crate) fn deterministic(reason: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(DeterministicFailure::new(reason))
 }
 
+/// How long [`GasKillerValidator::check_sim_endpoints`] waits for each chain's two `eth_chainId`
+/// reads before skipping the check for that chain.
+const SIM_ENDPOINT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Label set scoping a counter to a [`ValidationErrorClass`], rendered as `class="infra"`.
 type ValidationErrorLabels = [(&'static str, String); 1];
 
@@ -507,6 +511,8 @@ pub struct GasKillerValidator {
     sim_rpc_urls: HashMap<ChainRole, String>,
     /// Read-only providers per chain for chain detection and `stateTransitionCount` reads.
     providers: Arc<HashMap<ChainRole, ReadOnlyProvider>>,
+    /// Each chain role's `eth_chainId`, read once on first use: a chain's id never changes.
+    chain_ids: Arc<std::sync::RwLock<HashMap<ChainRole, u64>>>,
     /// Default chain for backwards compatibility
     default_chain: ChainRole,
     /// LRU cache of pre-built EvmSketch executors keyed by (rpc_url, block_number).
@@ -551,6 +557,7 @@ impl GasKillerValidator {
             sim_rpc_urls,
             chain_rpc_urls,
             providers,
+            chain_ids: Arc::default(),
             default_chain: ChainRole::L1,
             executor_cache: Arc::new(EvmSketchExecutorCache::new(capacity)),
             validator_metrics: None,
@@ -573,6 +580,7 @@ impl GasKillerValidator {
             sim_rpc_urls: chain_rpc_urls.clone(),
             chain_rpc_urls,
             providers,
+            chain_ids: Arc::default(),
             default_chain: ChainRole::L1,
             executor_cache: Arc::new(EvmSketchExecutorCache::new(capacity)),
             validator_metrics: None,
@@ -589,6 +597,7 @@ impl GasKillerValidator {
             sim_rpc_urls: chain_rpc_urls.clone(),
             chain_rpc_urls,
             providers,
+            chain_ids: Arc::default(),
             default_chain: ChainRole::L1,
             executor_cache: Arc::new(EvmSketchExecutorCache::new(capacity)),
             validator_metrics: None,
@@ -638,13 +647,85 @@ impl GasKillerValidator {
     }
 
     /// Returns the actual EVM chain ID (from `eth_chainId`) for the given chain role's RPC.
+    ///
+    /// Read once per role and then cached, since a chain's id never changes; a failed read is not
+    /// cached.
     pub async fn get_chain_id_for(&self, chain: ChainRole) -> Result<u64> {
-        self.providers
+        if let Some(id) = self
+            .chain_ids
+            .read()
+            .ok()
+            .and_then(|ids| ids.get(&chain).copied())
+        {
+            return Ok(id);
+        }
+        let id = self
+            .providers
             .get(&chain)
             .ok_or_else(|| anyhow::anyhow!("No provider configured for chain role: {}", chain))?
             .get_chain_id()
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch chain ID for chain {}: {}", chain, e))
+            .map_err(|e| anyhow::anyhow!("Failed to fetch chain ID for chain {}: {}", chain, e))?;
+        if let Ok(mut ids) = self.chain_ids.write() {
+            ids.insert(chain, id);
+        }
+        Ok(id)
+    }
+
+    /// Checks that each chain's simulation endpoint, where set apart from its chain RPC, reports
+    /// the chain RPC's `eth_chainId`. Tasks are matched to a chain by the chain RPC's id, but traced
+    /// on the simulation endpoint, so one pointed at another network would sign a digest for this
+    /// chain over that network's state. An Anvil fork without `--chain-id` reports its upstream's
+    /// id, so a fork of the chain passes. Call once at startup.
+    ///
+    /// Only a confirmed mismatch is an error. An endpoint that can't be read within
+    /// [`SIM_ENDPOINT_CHECK_TIMEOUT`] (say, a simulation fork still starting) is logged and
+    /// skipped, as is a chain with no usable chain RPC, so a brief outage doesn't stop startup.
+    ///
+    /// Limitation: a skipped chain is never checked again. A simulation endpoint on the wrong
+    /// network that is also unreachable at startup goes undetected for the life of the process,
+    /// so treat the "skipping" warning as a configuration problem to look into.
+    pub async fn check_sim_endpoints(&self) -> Result<()> {
+        for (&role, sim_url) in &self.sim_rpc_urls {
+            if self.chain_rpc_urls.get(&role) == Some(sim_url)
+                || !self.providers.contains_key(&role)
+            {
+                continue;
+            }
+            let sim_chain_id = async {
+                let url = sim_url
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("not a URL: {e}"))?;
+                alloy_provider::ProviderBuilder::new()
+                    .connect_http(url)
+                    .get_chain_id()
+                    .await
+                    .map_err(anyhow::Error::from)
+            };
+            let read = tokio::time::timeout(SIM_ENDPOINT_CHECK_TIMEOUT, async {
+                tokio::try_join!(self.get_chain_id_for(role), sim_chain_id)
+            })
+            .await;
+            let (chain_id, sim_chain_id) = match read {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(e)) => {
+                    warn!(chain = %role, error = %e, "couldn't check the simulation endpoint's chain id; skipping");
+                    continue;
+                }
+                Err(_) => {
+                    warn!(chain = %role, "timed out checking the simulation endpoint's chain id; skipping");
+                    continue;
+                }
+            };
+            if sim_chain_id != chain_id {
+                anyhow::bail!(
+                    "the {role} simulation endpoint reports chain id {sim_chain_id}, but the {role} \
+                     chain RPC reports {chain_id}; tasks for this chain would be traced on another \
+                     network's state"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Returns all supported chains
@@ -1028,6 +1109,60 @@ impl GasKillerValidator {
         head.checked_sub(confirmation_depth).filter(|&b| b > 0)
     }
 
+    /// Resolves the chain `task` is traced on from the chain id it announces (#543), rather than
+    /// from where the target happens to have code.
+    ///
+    /// The digest binds `task.chain_id`, so the trace must run on that chain: the configured chain
+    /// whose `eth_chainId` it is. A task announcing a chain this node serves on neither L1 nor L2 is
+    /// refused deterministically, so every honest node declines alike. The target must also have
+    /// code there; if this node's chain RPC sees none, that is an infra error, since a lagging RPC
+    /// may not see a just-deployed target yet.
+    ///
+    /// A failed RPC read is an infra error, retried like any other. Matching by id also means a
+    /// target deployed at the same address on L1 and L2 is traced on the chain the task names.
+    async fn detect_task_chain(&self, task: &GasKillerTaskData) -> Result<ChainRole> {
+        let mut served = Vec::new();
+        for role in crate::config::CHAIN_DETECTION_ORDER {
+            let Some(provider) = self.providers.get(&role) else {
+                continue;
+            };
+            let chain_id = self.get_chain_id_for(role).await?;
+            if chain_id != task.chain_id {
+                served.push(format!("{role} (chain id {chain_id})"));
+                continue;
+            }
+            // Read at latest, not at `task.block_height`: the chain RPC may be a pruned node that no
+            // longer holds that block's state, while the trace runs on the simulation endpoint.
+            // Ingress already refuses a target with no code at the task's height.
+            let code = provider
+                .get_code_at(task.target_address)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "eth_getCode for {} on {role} failed: {e}",
+                        task.target_address
+                    )
+                })?;
+            // Not deterministic: a chain RPC a few blocks behind may not see a just-deployed target
+            // yet, and a node that refused for good would decline a task the others sign. An
+            // honest router never announces a target without code, so retrying costs nothing.
+            if code.is_empty() {
+                anyhow::bail!(
+                    "target {} has no code on {role} (chain id {chain_id}) as this node's chain RPC \
+                     sees it",
+                    task.target_address
+                );
+            }
+            return Ok(role);
+        }
+        Err(deterministic(format!(
+            "task announces chain id {}, which is none of the chains this node serves ({}); \
+             refusing to sign a digest for a chain that can't be traced",
+            task.chain_id,
+            served.join(", ")
+        )))
+    }
+
     /// Computes storage updates by running local analysis.
     /// Automatically detects which chain the target address is on.
     /// Uses the block_height from task_data to ensure deterministic results matching the router.
@@ -1036,10 +1171,8 @@ impl GasKillerValidator {
             return Err(deterministic("block_height is required for validation"));
         }
 
-        // Detect which chain has the contract
-        let chain_id = self
-            .detect_chain_for_address(task_data.target_address)
-            .await?;
+        // Detect which chain has the contract, and refuse a task announced for another chain.
+        let chain_id = self.detect_task_chain(task_data).await?;
 
         // Get the RPC URL for the detected chain
         let rpc_url = self
@@ -1076,7 +1209,7 @@ impl GasKillerValidator {
         if task.block_height == 0 {
             return Err(deterministic("block_height is required for validation"));
         }
-        let chain = self.detect_chain_for_address(task.target_address).await?;
+        let chain = self.detect_task_chain(task).await?;
         let rpc_url = self
             .sim_rpc_url_for_chain(chain)
             .ok_or_else(|| anyhow::anyhow!("No RPC URL configured for chain: {}", chain))?;
@@ -1243,6 +1376,235 @@ mod tests {
             block_height: 12345,
             chain_id: 1u64,
         }
+    }
+
+    /// A validator over mocked L1 and L2 providers, answering `eth_chainId` 1 and 10. Each
+    /// asserter is queued with the responses its chain is expected to serve, in order.
+    fn two_chain_validator(l1: &Asserter, l2: &Asserter) -> GasKillerValidator {
+        let mut providers = HashMap::new();
+        providers.insert(
+            ChainRole::L1,
+            ProviderBuilder::new().connect_mocked_client(l1.clone()),
+        );
+        providers.insert(
+            ChainRole::L2,
+            ProviderBuilder::new().connect_mocked_client(l2.clone()),
+        );
+        let mut validator = GasKillerValidator::with_rpc_url("http://127.0.0.1:1/unreachable");
+        validator.providers = Arc::new(providers);
+        validator
+    }
+
+    fn push_chain_id(asserter: &Asserter, id: u64) {
+        asserter.push_success(&alloy::primitives::U64::from(id));
+    }
+
+    fn push_code(asserter: &Asserter, code: &[u8]) {
+        asserter.push_success(&alloy::primitives::Bytes::copy_from_slice(code));
+    }
+
+    #[tokio::test]
+    async fn a_task_is_traced_on_the_chain_it_announces() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        push_chain_id(&l2, 10);
+        push_code(&l2, &[0x60]);
+        let validator = two_chain_validator(&l1, &l2);
+        let mut task = create_test_task_data();
+        task.chain_id = 10;
+
+        assert_eq!(
+            validator.detect_task_chain(&task).await.unwrap(),
+            ChainRole::L2
+        );
+    }
+
+    /// A target deployed at the same address on L1 and L2 is traced on the chain the task names,
+    /// not on whichever chain detection reaches first.
+    #[tokio::test]
+    async fn a_target_on_both_chains_is_traced_on_the_announced_one() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        push_chain_id(&l2, 10);
+        // L1 also has code at this address, but it is never asked: L1 isn't the announced chain.
+        push_code(&l2, &[0x60]);
+        let validator = two_chain_validator(&l1, &l2);
+        let mut task = create_test_task_data();
+        task.chain_id = 10;
+
+        assert_eq!(
+            validator.detect_task_chain(&task).await.unwrap(),
+            ChainRole::L2
+        );
+    }
+
+    /// A router announcing a chain this node serves on neither L1 nor L2 is refused,
+    /// deterministically, so every honest node declines without retrying (#543).
+    #[tokio::test]
+    async fn a_task_announced_for_an_unserved_chain_is_refused_deterministically() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        push_chain_id(&l2, 10);
+        let validator = two_chain_validator(&l1, &l2);
+        let mut task = create_test_task_data();
+        task.chain_id = 100;
+
+        let error = validator.detect_task_chain(&task).await.unwrap_err();
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Deterministic
+        );
+        let message = error.to_string();
+        assert!(message.contains("chain id 100"), "{message}");
+        assert!(message.contains("l1 (chain id 1)"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_target_without_code_on_the_announced_chain_is_retried_not_refused() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        push_code(&l1, &[]);
+        let validator = two_chain_validator(&l1, &l2);
+        let task = create_test_task_data(); // chain_id 1
+
+        // A chain RPC behind the tip may not see a just-deployed target yet, so the node retries
+        // rather than refusing a task the other nodes can sign.
+        let error = validator.detect_task_chain(&task).await.unwrap_err();
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Infra
+        );
+    }
+
+    /// A failed read proves nothing about the task, so it is an infra error that the node retries,
+    /// never a deterministic refusal.
+    #[tokio::test]
+    async fn a_failed_rpc_read_is_retried_not_refused() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        l1.push_failure_msg("connection reset");
+        let validator = two_chain_validator(&l1, &l2);
+        let error = validator
+            .detect_task_chain(&create_test_task_data())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Infra
+        );
+
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        l1.push_failure_msg("connection reset");
+        let validator = two_chain_validator(&l1, &l2);
+        let error = validator
+            .detect_task_chain(&create_test_task_data())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Infra
+        );
+    }
+
+    /// A chain's id is read once: the second task resolves with no `eth_chainId` queued.
+    #[tokio::test]
+    async fn chain_ids_are_read_once() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        push_code(&l1, &[0x60]);
+        push_code(&l1, &[0x60]);
+        let validator = two_chain_validator(&l1, &l2);
+        let task = create_test_task_data();
+
+        for _ in 0..2 {
+            assert_eq!(
+                validator.detect_task_chain(&task).await.unwrap(),
+                ChainRole::L1
+            );
+        }
+    }
+
+    /// An endpoint that can't be reached, and a chain with no usable chain RPC, are skipped with a
+    /// warning: only a confirmed chain id mismatch stops startup.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_skips_what_it_cannot_read() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        let mut validator = two_chain_validator(&l1, &l2);
+        // L1's simulation endpoint refuses connections.
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, closed_port_url().await);
+        // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed L2_HTTP_RPC).
+        Arc::get_mut(&mut validator.providers)
+            .unwrap()
+            .remove(&ChainRole::L2);
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L2, closed_port_url().await);
+        validator.check_sim_endpoints().await.unwrap();
+    }
+
+    /// A local URL nothing listens on: a port the OS handed out, then released.
+    async fn closed_port_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    /// Serves `eth_chainId` = `chain_id` over HTTP on a local port, for one connection per request.
+    async fn serve_chain_id(chain_id: u64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let id = request
+                    .split("\"id\":")
+                    .nth(1)
+                    .and_then(|rest| rest.split([',', '}']).next())
+                    .unwrap_or("0")
+                    .trim()
+                    .to_string();
+                let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"0x{chain_id:x}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// A simulation endpoint on another network than its chain RPC stops startup.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_refuses_a_mismatched_chain_id() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        let mut validator = two_chain_validator(&l1, &l2);
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, serve_chain_id(5).await);
+
+        let error = validator.check_sim_endpoints().await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("reports chain id 5"), "{message}");
+    }
+
+    /// A simulation endpoint reporting its chain RPC's id (an Anvil fork, say) passes.
+    #[tokio::test]
+    async fn the_sim_endpoint_check_accepts_a_matching_chain_id() {
+        let (l1, l2) = (Asserter::new(), Asserter::new());
+        push_chain_id(&l1, 1);
+        let mut validator = two_chain_validator(&l1, &l2);
+        validator
+            .sim_rpc_urls
+            .insert(ChainRole::L1, serve_chain_id(1).await);
+
+        validator.check_sim_endpoints().await.unwrap();
     }
 
     #[tokio::test]
