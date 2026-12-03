@@ -373,8 +373,9 @@ pub enum OnchainValidationError {
     /// A zero-value task for a target that doesn't report the v0.2.0 interface: its SDK predates
     /// v0.2.0, so the router can't settle it.
     TargetSdkPredatesV020,
-    /// The target answers `true` to `supportsInterface(0xffffffff)`, which ERC-165 reserves as
-    /// never supported, so its `true` for the v0.2.0 interface proves nothing.
+    /// The target doesn't answer `supportsInterface(0xffffffff)` with `false`, as ERC-165 requires
+    /// (it answers `true`, reverts, or returns a non-`bool`), so its `true` for the v0.2.0
+    /// interface proves nothing.
     InterfaceCatchAll,
     RpcError(String),
 }
@@ -413,7 +414,7 @@ impl fmt::Display for OnchainValidationError {
             ),
             Self::InterfaceCatchAll => write!(
                 f,
-                "target_address answers true to supportsInterface(0xffffffff), which ERC-165 reserves as never supported, so its answer for the Gas Killer SDK v0.2.0 interface can't be trusted; its supportsInterface (or fallback) must return false for unsupported interface ids"
+                "target_address doesn't answer supportsInterface(0xffffffff) with false, as ERC-165 requires (it answered true, reverted, or returned a non-bool), so its answer for the Gas Killer SDK v0.2.0 interface can't be trusted; its supportsInterface (or fallback) must return false for unsupported interface ids"
             ),
             Self::RpcError(msg) => write!(f, "RPC error during onchain validation: {msg}"),
         }
@@ -615,7 +616,8 @@ async fn validate_onchain<P: Provider + Clone>(
 enum InterfaceProbe {
     Supported,
     Unsupported,
-    /// It claims the interface, but also claims `0xffffffff`, so the claim means nothing.
+    /// It claims the interface, but doesn't answer `false` for `0xffffffff` (it answers `true`,
+    /// reverts, or returns a non-`bool`), so it isn't ERC-165 compliant and the claim means nothing.
     CatchAll,
 }
 
@@ -624,9 +626,13 @@ const INVALID_INTERFACE_ID: alloy_primitives::FixedBytes<4> =
     alloy_primitives::FixedBytes([0xff, 0xff, 0xff, 0xff]);
 
 /// Asks `target` whether it supports the v0.2.0 interface, following ERC-165's detection rule: a
-/// `true` counts only if `supportsInterface(0xffffffff)` is `false`, so a contract whose
-/// `supportsInterface` or fallback answers `true` to everything doesn't pass (#545). The second
-/// call is made only when the first answers `true`.
+/// `true` counts only if `supportsInterface(0xffffffff)` answers `false`. A second call that
+/// answers `true`, reverts, or returns something other than a `bool` marks the contract as not
+/// ERC-165 compliant, so a `supportsInterface` or fallback that answers `true` to everything
+/// doesn't pass (#545). The second call is made only when the first answers `true`.
+///
+/// Only ERC-165's sentinel is checked: a contract can still claim any id it likes, but it gains
+/// nothing, since settlement must still accept the operators' signature over the v0.2.0 digest.
 async fn probe_v0_2_0_interface<P: Provider + Clone>(
     provider: &P,
     health: Option<&RpcHealth>,
@@ -634,23 +640,25 @@ async fn probe_v0_2_0_interface<P: Provider + Clone>(
     target: Address,
 ) -> Result<InterfaceProbe, OnchainValidationError> {
     let sdk = GasKillerSDK::new(target, provider.clone());
+    // `Some(answer)` for a `bool` answer; `None` when the call executed but reverted or returned
+    // something that isn't a `bool`. A transport failure is an `RpcError`.
     let supports = |id| {
         let call = sdk.supportsInterface(id);
         async move {
             // A revert is the node answering, so it counts as a healthy call.
             let answered = match call.call().await {
-                Ok(supported) => Ok(supported),
-                Err(err) if answered_without_support(&err) => Ok(false),
+                Ok(supported) => Ok(Some(supported)),
+                Err(err) if answered_without_support(&err) => Ok(None),
                 Err(err) => Err(err),
             };
             record_rpc(health, chain, answered)
                 .map_err(|e| OnchainValidationError::RpcError(e.to_string()))
         }
     };
-    if !supports(GAS_KILLER_INTERFACE_ID).await? {
+    if supports(GAS_KILLER_INTERFACE_ID).await? != Some(true) {
         return Ok(InterfaceProbe::Unsupported);
     }
-    if supports(INVALID_INTERFACE_ID).await? {
+    if supports(INVALID_INTERFACE_ID).await? != Some(false) {
         return Ok(InterfaceProbe::CatchAll);
     }
     Ok(InterfaceProbe::Supported)
@@ -4808,6 +4816,37 @@ mod tests {
                     "expected InterfaceCatchAll, got {err}"
                 );
                 assert_eq!(ApiError::from(err).code, ErrorCode::InvalidRequest);
+            }
+        }
+
+        /// ERC-165 says a second call that fails means the contract isn't compliant, so a target
+        /// that claims the interface but reverts, or returns a non-`bool`, for `0xffffffff` is
+        /// refused like one that answers `true`.
+        #[tokio::test]
+        async fn a_target_whose_catch_all_probe_does_not_answer_false_is_refused() {
+            let reverting = |a: &Asserter| {
+                push_supports(a, true);
+                a.push(alloy::rpc::json_rpc::ResponsePayload::Failure(
+                    alloy::rpc::json_rpc::ErrorPayload {
+                        code: 3,
+                        message: "execution reverted".into(),
+                        data: None,
+                    },
+                ));
+            };
+            let non_bool = |a: &Asserter| {
+                push_supports(a, true);
+                a.push_success(&Bytes::new()); // empty return data doesn't decode as a bool
+            };
+            for setup in [&reverting as &dyn Fn(&Asserter), &non_bool] {
+                let providers = valued_providers(setup);
+                let err = validate_onchain(&providers, None, &zero_value_body())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, OnchainValidationError::InterfaceCatchAll),
+                    "expected InterfaceCatchAll, got {err}"
+                );
             }
         }
 
