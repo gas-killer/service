@@ -1,10 +1,9 @@
 # Build stage
-# Keep the builder at or above the minimum rustc the lockfile needs (>= 1.91);
-# rust-toolchain.toml (channel = "stable") would otherwise download a toolchain
-# at image-build time. Pin the -bookworm variant so the binary links against the
-# same glibc as the bookworm runtime stage below (the default rust:slim tracks
-# Debian trixie, whose newer glibc is absent on bookworm → GLIBC_2.38 not found).
-FROM rust:1.96-slim-bookworm AS builder
+# Use the toolchain rust-toolchain.toml pins, which this build copies in: a different one would be
+# downloaded at image-build time. Pin the -bookworm variant so the binary links against the
+# same glibc as the bookworm runtime stage below (the default rust:slim tracks Debian trixie,
+# whose newer glibc is absent on bookworm → GLIBC_2.38 not found).
+FROM rust:1.100.0-slim-bookworm AS builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
     pkg-config \
