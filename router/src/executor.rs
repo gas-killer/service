@@ -7,7 +7,6 @@ use alloy::network::Ethereum;
 use alloy_primitives::{Address, Bytes, FixedBytes, U256};
 use alloy_provider::Provider;
 use anyhow::{Result, bail};
-use commonware_avs_router::executor::ExecutionResult;
 use gas_killer_common::ChainRole;
 use gas_killer_common::bindings::gaskillersdk::GasKillerSDK;
 use gas_killer_common::bindings::schnorrstakeregistry::ISchnorrStakeRegistry;
@@ -126,6 +125,18 @@ pub const INTERFACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Each `(chain_id, target)`'s ERC-165 answer and when it was read.
 type InterfaceCache = HashMap<(u64, Address), (bool, Instant)>;
+
+/// Outcome of a settlement transaction, reported back so the round can tell whether its height
+/// executed. Formerly `commonware_avs_router::executor::ExecutionResult`, the only item the router
+/// still used from that crate.
+#[derive(Debug, Clone)]
+pub struct ExecutionResult {
+    pub transaction_hash: String,
+    pub block_number: Option<u64>,
+    pub gas_used: Option<u64>,
+    pub status: Option<bool>,
+    pub contract_address: Option<String>,
+}
 
 /// Handler for executing verifyAndUpdate transactions with multi-chain support
 #[derive(Clone)]

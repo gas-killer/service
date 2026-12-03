@@ -2297,7 +2297,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-bindings"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -2312,7 +2312,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-core"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -2340,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-eigenlayer"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -2353,34 +2353,6 @@ dependencies = [
  "eigen-utils",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "commonware-avs-router"
-version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
-dependencies = [
- "alloy",
- "alloy-primitives",
- "alloy-provider",
- "anyhow",
- "async-trait",
- "bytes",
- "commonware-actor",
- "commonware-avs-bindings",
- "commonware-avs-core",
- "commonware-codec",
- "commonware-consensus",
- "commonware-cryptography",
- "commonware-p2p",
- "commonware-parallel",
- "commonware-runtime",
- "commonware-utils",
- "eigen-crypto-bls",
- "futures",
- "rand_core 0.6.4",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4172,7 +4144,6 @@ dependencies = [
  "commonware-avs-bindings",
  "commonware-avs-core",
  "commonware-avs-eigenlayer",
- "commonware-avs-router",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-p2p",
