@@ -144,6 +144,24 @@ pub(crate) fn deterministic(reason: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(DeterministicFailure::new(reason))
 }
 
+/// Refuses a task whose announced chain id is not the chain its target was detected and traced
+/// on (#543). The digest binds `task.chain_id`, so signing it over state traced on another chain
+/// would let the signature settle on a chain whose state nobody traced. Deterministic: every honest
+/// node detects the same chain and refuses the task the same way.
+fn ensure_task_chain(
+    task_chain_id: u64,
+    traced_chain: ChainRole,
+    traced_chain_id: u64,
+) -> Result<()> {
+    if task_chain_id != traced_chain_id {
+        return Err(deterministic(format!(
+            "task announces chain id {task_chain_id}, but its target was found on {traced_chain} \
+             (chain id {traced_chain_id}); refusing to sign a digest for a chain that wasn't traced"
+        )));
+    }
+    Ok(())
+}
+
 /// Label set scoping a counter to a [`ValidationErrorClass`], rendered as `class="infra"`.
 type ValidationErrorLabels = [(&'static str, String); 1];
 
@@ -1028,6 +1046,15 @@ impl GasKillerValidator {
         head.checked_sub(confirmation_depth).filter(|&b| b > 0)
     }
 
+    /// Detects the chain `task`'s target is deployed on and checks that it is the chain the task
+    /// announces (see [`ensure_task_chain`]). Both trace paths go through here before tracing.
+    async fn detect_task_chain(&self, task: &GasKillerTaskData) -> Result<ChainRole> {
+        let chain = self.detect_chain_for_address(task.target_address).await?;
+        let traced_chain_id = self.get_chain_id_for(chain).await?;
+        ensure_task_chain(task.chain_id, chain, traced_chain_id)?;
+        Ok(chain)
+    }
+
     /// Computes storage updates by running local analysis.
     /// Automatically detects which chain the target address is on.
     /// Uses the block_height from task_data to ensure deterministic results matching the router.
@@ -1036,10 +1063,8 @@ impl GasKillerValidator {
             return Err(deterministic("block_height is required for validation"));
         }
 
-        // Detect which chain has the contract
-        let chain_id = self
-            .detect_chain_for_address(task_data.target_address)
-            .await?;
+        // Detect which chain has the contract, and refuse a task announced for another chain.
+        let chain_id = self.detect_task_chain(task_data).await?;
 
         // Get the RPC URL for the detected chain
         let rpc_url = self
@@ -1076,7 +1101,7 @@ impl GasKillerValidator {
         if task.block_height == 0 {
             return Err(deterministic("block_height is required for validation"));
         }
-        let chain = self.detect_chain_for_address(task.target_address).await?;
+        let chain = self.detect_task_chain(task).await?;
         let rpc_url = self
             .sim_rpc_url_for_chain(chain)
             .ok_or_else(|| anyhow::anyhow!("No RPC URL configured for chain: {}", chain))?;
@@ -1243,6 +1268,25 @@ mod tests {
             block_height: 12345,
             chain_id: 1u64,
         }
+    }
+
+    #[test]
+    fn a_task_for_the_traced_chain_is_accepted() {
+        ensure_task_chain(1, ChainRole::L1, 1).unwrap();
+    }
+
+    /// A router announcing chain 100 for a target traced on chain 1 is refused, deterministically,
+    /// so every honest node declines it without retrying (#543).
+    #[test]
+    fn a_task_announced_for_another_chain_is_refused_deterministically() {
+        let error = ensure_task_chain(100, ChainRole::L1, 1).unwrap_err();
+        assert_eq!(
+            ValidationErrorClass::of(&error),
+            ValidationErrorClass::Deterministic
+        );
+        let message = error.to_string();
+        assert!(message.contains("chain id 100"), "{message}");
+        assert!(message.contains("chain id 1)"), "{message}");
     }
 
     #[tokio::test]
