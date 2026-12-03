@@ -86,10 +86,9 @@ ctor_args = [
   # The diff it produces is the same size as a one-generation diff — at most 16 board words plus
   # the counter — which is what makes an unmineable computation landable at all.
   #
-  # ONE exercise, deliberately: run_scenario resolves `block_height = 0` once for the whole file
-  # and reuses it, so in a serial multi-request scenario every request after the first carries a
-  # reference block that the preceding settlement has already advanced past, and the router
-  # rejects the rendered payload as PAYLOAD_EXPIRED. Tracked in gas-killer/service#357.
+  # ONE exercise, to keep the unbounded leg short. run_scenario now anchors each serial request
+  # at the head read just before it is sent (gas-killer/service#357), so a second exercise, e.g.
+  # the 1-generation step #353 had, would no longer expire behind the first one's settlement.
   [[examples.exercise]]
   label = "life_step_3"
   sig   = "step(uint32)"
