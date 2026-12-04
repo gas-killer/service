@@ -11,20 +11,29 @@
 //! ```
 //!
 //! `common/tests/schnorr_parity.rs` regenerates the vectors on every `cargo test` and fails if
-//! they no longer match the committed file, so a change to the signing convention can't leave
-//! the fixture stale. When the change is intended: bump [`CONVENTION_VERSION`], rewrite the file
-//! with `--write`, and copy it to the SDK, whose test checks the version it was written against.
+//! they no longer match the committed file, or no longer match the digest [`CONVENTIONS`] pins
+//! for the current version, so a change to the signing convention can't leave the fixture stale
+//! or keep its old version number. When the change is intended: append a new version to
+//! [`CONVENTIONS`] with the new digest, rewrite the file with `--write`, and copy it to the SDK,
+//! whose test checks the version it was written against.
 
-use alloy_primitives::{Address, hex, keccak256};
+use alloy_primitives::{Address, B256, hex, keccak256};
 use gas_killer_common::schnorr::musig::{Coordinator, Participant};
 use gas_killer_common::schnorr::{Entropy, PrivateKey, PublicKey};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-/// The version of the signing convention the vectors encode. Bump it with any intentional change
-/// to the vectors, so every consumer has to opt in to the new ones explicitly.
-pub const CONVENTION_VERSION: u32 = 1;
+/// Every signing-convention version, with the digest of the vectors it produces (see
+/// [`digest`]). Append-only: a change to the vectors adds a new version rather than editing an
+/// entry, so every consumer has to opt in to the new vectors explicitly.
+pub const CONVENTIONS: &[(u32, &str)] = &[(
+    1,
+    "0x609ee2d92f07207d68ee4df3471c62d868880070875ab221c6835fe0605b6a70",
+)];
+
+/// The version of the signing convention the vectors encode: the newest entry in [`CONVENTIONS`].
+pub const CONVENTION_VERSION: u32 = CONVENTIONS[CONVENTIONS.len() - 1].0;
 
 /// Names what produced the file, by role rather than by path.
 pub const GENERATOR: &str = "gas-killer-common aggregate-Schnorr parity generator";
@@ -39,8 +48,6 @@ pub const FIXTURE_PATH: &str = "tests/fixtures/schnorr-parity.json";
 pub struct Fixture {
     pub generator: String,
     pub convention_version: u32,
-    /// The commit the generator ran at. Provenance only: the drift test ignores it.
-    pub source_commit: String,
     #[serde(flatten)]
     pub vectors: Vectors,
 }
@@ -145,17 +152,9 @@ pub fn vectors() -> Vectors {
     }
 }
 
-/// The commit this checkout is at, or "unknown" outside a git checkout.
-#[allow(dead_code)] // Only `main` uses it; the drift test includes this file as a module.
-fn source_commit() -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+/// keccak256 of the vectors' compact JSON: what [`CONVENTIONS`] pins for each version.
+pub fn digest(vectors: &Vectors) -> B256 {
+    keccak256(serde_json::to_vec(vectors).expect("serializes"))
 }
 
 #[allow(dead_code)] // The drift test includes this file as a module and never calls `main`.
@@ -163,7 +162,6 @@ fn main() {
     let fixture = Fixture {
         generator: GENERATOR.to_string(),
         convention_version: CONVENTION_VERSION,
-        source_commit: source_commit(),
         vectors: vectors(),
     };
     let json = serde_json::to_string_pretty(&fixture).expect("serializes") + "\n";

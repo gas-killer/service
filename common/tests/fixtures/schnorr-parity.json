@@ -1,7 +1,6 @@
 {
   "generator": "gas-killer-common aggregate-Schnorr parity generator",
   "conventionVersion": 1,
-  "sourceCommit": "a25d28f3274013556aa826872a0c5e1593a5b25e",
   "opX": [
     "0x786557ebb05caaa341dd70766e782f55d93a4f23d964cf9dd8a440096627cc0e",
     "0x6df893da6269a5645ad4ef89d68c2f24ac820f92f09a0a50ccf8d2d17c31de85",
