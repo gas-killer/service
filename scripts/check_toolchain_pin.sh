@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Checks that every place naming the Rust toolchain agrees with rust-toolchain.toml's pinned
-# channel:
+# Checks that the places this repo names its Rust toolchain agree with rust-toolchain.toml's
+# pinned channel:
 #   - each CI workflow's dtolnay/rust-toolchain step, through its `toolchain:` input;
 #   - each Dockerfile stage built `FROM rust:<version>`;
 #   - each such stage's `ENV RUSTUP_TOOLCHAIN`, which must be set, so the build uses the image's
 #     toolchain rather than downloading what the toolchain file lists.
+# Nothing else is checked: a toolchain installed another way (another setup action, `rustup
+# default`, a rustup install script) is not seen, so pin any such step by hand.
 # Runs from any directory in the repository, under bash 3.2 or later and any POSIX awk. Exits
 # non-zero, listing each mismatch.
 set -euo pipefail
+trap 'echo "check_toolchain_pin.sh: a command failed at line ${LINENO}, so the check did not complete" >&2' ERR
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -96,9 +99,10 @@ scan_dockerfile() {
     }
     rust && keyword == "ENV" {
       rest = substr(line, 4)
-      if (match(rest, /RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?[^"\047[:space:]]+/)) {
+      # Anchored at a word start, so MY_RUSTUP_TOOLCHAIN does not count.
+      if (match(rest, /(^|[[:space:]])RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?[^"\047[:space:]]+/)) {
         value = substr(rest, RSTART, RLENGTH)
-        sub(/^RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?/, "", value)
+        sub(/^[[:space:]]*RUSTUP_TOOLCHAIN[=[:space:]]+["\047]?/, "", value)
         toolchain = value
       }
     }
@@ -106,24 +110,37 @@ scan_dockerfile() {
   ' "$1"
 }
 
+# Every listing and scan runs as a plain command substitution, so `set -e` stops the script if
+# one fails: a scanner that crashed must not read as "nothing to report".
+workflows=$(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
+dockerfiles=$(git ls-files '*Dockerfile*')
+if [[ -z "$workflows" || -z "$dockerfiles" ]]; then
+  echo "found no workflows or no Dockerfiles to check; is this the right repository?" >&2
+  exit 1
+fi
+
 while IFS= read -r workflow; do
+  steps=$(scan_workflow "$workflow")
   while read -r location toolchain; do
+    [[ -n "$location" ]] || continue
     if [[ "$toolchain" != "$channel" ]]; then
       fail "${location}: dtolnay/rust-toolchain step uses toolchain '${toolchain}', expected '${channel}'"
     fi
-  done < <(scan_workflow "$workflow")
-done < <(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
+  done <<<"$steps"
+done <<<"$workflows"
 
 while IFS= read -r dockerfile; do
+  stages=$(scan_dockerfile "$dockerfile")
   while read -r location version toolchain; do
+    [[ -n "$location" ]] || continue
     if [[ "$version" != "$channel" ]]; then
       fail "${location}: FROM rust:${version}, expected rust:${channel}"
     fi
     if [[ "$toolchain" != "$channel" ]]; then
       fail "${location}: this stage's ENV RUSTUP_TOOLCHAIN is '${toolchain/#-/unset}', expected '${channel}'"
     fi
-  done < <(scan_dockerfile "$dockerfile")
-done < <(git ls-files '*Dockerfile*')
+  done <<<"$stages"
+done <<<"$dockerfiles"
 
 if [[ $status -eq 0 ]]; then
   echo "Rust toolchain pinned to ${channel} everywhere"
