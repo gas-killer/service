@@ -75,7 +75,7 @@ echo "🔖 checking out $EXAMPLES_REF"
 # A pinned SHA already in the checkout (a CI cache hit, or a second local run) needs no network:
 # skipping the fetch keeps a warm checkout from failing on an unreachable remote. A branch or tag
 # can move, so it is always fetched.
-if [[ "${EXAMPLES_REF,,}" =~ ^[0-9a-f]{40}$ ]] \
+if [[ "$EXAMPLES_REF" =~ ^[0-9a-fA-F]{40}$ ]] \
   && git -C "$EXAMPLES_DIR" cat-file -e "${EXAMPLES_REF}^{commit}" 2>/dev/null; then
   echo "   already present; skipping the fetch"
 else

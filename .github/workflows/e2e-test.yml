@@ -122,11 +122,13 @@ jobs:
       # Nested legs build the SDK from SDK_DIR rather than the submodule, so the submodule's build
       # output is never in their .examples; they save under their own key, or a nested leg saving
       # first would leave every plain leg rebuilding the via_ir SDK on each hit.
+      # Prefixed per workflow: this job's .examples is only valid for its own fetch_examples.sh
+      # settings, so another workflow's run must never restore it.
       - name: Cache the example contracts
         uses: actions/cache@v4
         with:
           path: .examples
-          key: examples-${{ runner.os }}-${{ hashFiles('scripts/examples/fetch_examples.sh') }}${{ matrix.nested_sdk && '-nested' || '' }}
+          key: examples-e2e-${{ runner.os }}-${{ hashFiles('scripts/examples/fetch_examples.sh') }}${{ matrix.nested_sdk && '-nested' || '' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
