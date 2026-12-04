@@ -1,10 +1,13 @@
 # Build stage
-# Keep the builder at or above the minimum rustc the lockfile needs (>= 1.91);
-# rust-toolchain.toml (channel = "stable") would otherwise download a toolchain
-# at image-build time. Pin the -bookworm variant so the binary links against the
-# same glibc as the bookworm runtime stage below (the default rust:slim tracks
+# The image is the toolchain rust-toolchain.toml pins. Pin the -bookworm variant so the binary
+# links against the same glibc as the bookworm runtime stage below (the default rust:slim tracks
 # Debian trixie, whose newer glibc is absent on bookworm → GLIBC_2.38 not found).
-FROM rust:1.96-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
+# Build with the image's own toolchain as shipped. Without this, rustup reads the copied-in
+# rust-toolchain.toml and downloads the components and cross targets it lists for local
+# development (rust-src, rust-analyzer, wasm, windows, musl, aarch64), which the build doesn't
+# use. scripts/check_toolchain_pin.sh keeps this, the image tag and the toolchain file in step.
+ENV RUSTUP_TOOLCHAIN=1.100.1
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
     pkg-config \

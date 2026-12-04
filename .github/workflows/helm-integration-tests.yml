@@ -183,7 +183,9 @@ jobs:
           version: "latest"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1

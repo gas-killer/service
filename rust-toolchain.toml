@@ -1,6 +1,10 @@
 [toolchain]
 # channel = "nightly"
-channel = "stable"
+# Pinned, so a new stable release can't break every branch at once (#491, #493). Bump it in one
+# reviewable PR: the CI workflows' dtolnay/rust-toolchain `toolchain:` inputs, and the Dockerfiles'
+# rust:<version> images and ENV RUSTUP_TOOLCHAIN lines, must match; scripts/check_toolchain_pin.sh
+# checks this in rust-ci.yml.
+channel = "1.100.1"
 # components = [ "rust-src", "rust-analyzer", "rustc-codegen-cranelift", "miri", "llvm-tools", "rust-docs-json" ]
 components = [ "rust-src", "rust-analyzer" ]
 targets = [

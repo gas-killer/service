@@ -44,9 +44,13 @@ jobs:
           git-fetch-with-cli = true
           EOF
 
+      - name: Check the Rust toolchain pin is consistent
+        run: "$GITHUB_WORKSPACE/scripts/check_toolchain_pin.sh"
+
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache cargo builds
