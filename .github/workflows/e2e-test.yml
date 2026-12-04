@@ -116,6 +116,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      # The example-contracts checkout fetch_examples.sh clones, with ~20 nested submodules and
+      # their full history, plus its Foundry build output (#352). Keyed on the script, which pins
+      # EXAMPLES_REF; a hit skips the clone entirely and the script needs no network. No
+      # restore-keys: a partial hit would bring back the previous pin's out/, where an artifact
+      # for a contract the new pin removed could survive and pass the artifact check.
+      # Nested legs build the SDK from SDK_DIR rather than the submodule, so the submodule's build
+      # output is never in their .examples; they save under their own key, or a nested leg saving
+      # first would leave every plain leg rebuilding the via_ir SDK on each hit.
+      # Prefixed per workflow: this job's .examples is only valid for its own fetch_examples.sh
+      # settings, so another workflow's run must never restore it.
+      - name: Cache the example contracts
+        uses: actions/cache@v4
+        with:
+          path: .examples
+          key: examples-e2e-${{ runner.os }}-${{ hashFiles('scripts/examples/fetch_examples.sh') }}${{ matrix.nested_sdk && '-nested' || '' }}
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 

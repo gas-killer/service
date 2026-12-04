@@ -203,6 +203,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      # The example-contracts checkout fetch_examples.sh clones, with ~20 nested submodules and
+      # their full history, plus its Foundry build output (#352). Keyed on the script, which pins
+      # EXAMPLES_REF; a hit skips the clone entirely and the script needs no network. No
+      # restore-keys: a partial hit would bring back the previous pin's out/, where an artifact
+      # for a contract the new pin removed could survive and pass the artifact check.
+      # Prefixed per workflow: this job's .examples is only valid for its own fetch_examples.sh
+      # settings, so another workflow's run must never restore it.
+      - name: Cache the example contracts
+        uses: actions/cache@v4
+        with:
+          path: .examples
+          key: examples-helm-${{ runner.os }}-${{ hashFiles('scripts/examples/fetch_examples.sh') }}
+
       # Build test scripts early to avoid delays after router starts
       # The router has a 180s internal timeout, so we need to minimize time between
       # router startup and triggering tasks

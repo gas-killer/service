@@ -3,8 +3,10 @@
 # Fetches and builds the public gas-killer/example-contracts library so the `deploy_example`
 # binary has Foundry artifacts to deploy from.
 #
-# Idempotent: clones on the first run, then fetches and re-checks-out the pinned revision on
-# every later run. The checkout is gitignored — it is a build input, not part of this repo.
+# Idempotent: clones on the first run, then re-checks-out the pinned revision on every later run.
+# A later run fetches only when it needs to: a full commit SHA already in the checkout is used as
+# is, with no network, while a branch or tag is always fetched since it can move. The checkout is
+# gitignored — it is a build input, not part of this repo.
 #
 # EXAMPLES_REF pins a commit rather than a branch so a rebuild is reproducible. Override it
 # with a branch name to track upstream:
@@ -70,15 +72,24 @@ else
 fi
 
 echo "🔖 checking out $EXAMPLES_REF"
-git -C "$EXAMPLES_DIR" fetch --tags origin
-# A pinned SHA is not necessarily reachable by a branch name, so fetch it directly. Tolerated
-# if it fails: the ref may already be local, or may be a branch the fetch above resolved.
-git -C "$EXAMPLES_DIR" fetch origin "$EXAMPLES_REF" 2>/dev/null || true
+# A pinned SHA already in the checkout (a CI cache hit, or a second local run) needs no network:
+# skipping the fetch keeps a warm checkout from failing on an unreachable remote. A branch or tag
+# can move, so it is always fetched.
+if [[ "$EXAMPLES_REF" =~ ^[0-9a-fA-F]{40}$ ]] \
+  && git -C "$EXAMPLES_DIR" cat-file -e "${EXAMPLES_REF}^{commit}" 2>/dev/null; then
+  echo "   already present; skipping the fetch"
+else
+  git -C "$EXAMPLES_DIR" fetch --tags origin
+  # A pinned SHA is not necessarily reachable by a branch name, so fetch it directly. Tolerated
+  # if it fails: the ref may already be local, or may be a branch the fetch above resolved.
+  git -C "$EXAMPLES_DIR" fetch origin "$EXAMPLES_REF" 2>/dev/null || true
+fi
 git -C "$EXAMPLES_DIR" checkout --detach "$EXAMPLES_REF" 2>/dev/null \
   || git -C "$EXAMPLES_DIR" checkout --detach "origin/$EXAMPLES_REF"
 
 # The SDK remappings resolve through the submodule's own lib/ tree, so this must be recursive
-# or the build fails on unresolved EigenLayer and OpenZeppelin imports.
+# or the build fails on unresolved EigenLayer and OpenZeppelin imports. Submodule commits already
+# in a warm checkout are not fetched again.
 echo "🔗 syncing submodules (recursive)"
 git -C "$EXAMPLES_DIR" submodule update --init --recursive
 
