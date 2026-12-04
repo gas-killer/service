@@ -1528,27 +1528,43 @@ mod tests {
     /// warning: only a confirmed chain id mismatch stops startup.
     #[tokio::test]
     async fn the_sim_endpoint_check_skips_what_it_cannot_read() {
-        let (l1, l2) = (Asserter::new(), Asserter::new());
-        push_chain_id(&l1, 1);
-        let mut validator = two_chain_validator(&l1, &l2);
-        // L1's simulation endpoint refuses connections.
-        validator
-            .sim_rpc_urls
-            .insert(ChainRole::L1, closed_port_url().await);
-        // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed L2_HTTP_RPC).
-        Arc::get_mut(&mut validator.providers)
-            .unwrap()
-            .remove(&ChainRole::L2);
-        validator
-            .sim_rpc_urls
-            .insert(ChainRole::L2, closed_port_url().await);
-        validator.check_sim_endpoints().await.unwrap();
+        // L1's simulation endpoint, once per way of being unreachable: a server that drops every
+        // connection unanswered, and a refused connection. Port 0 can't be connected to, so the
+        // refusal is immediate and no other test's server can ever hold that port.
+        for l1_sim_url in [unanswering_url().await, "http://127.0.0.1:0".to_string()] {
+            let (l1, l2) = (Asserter::new(), Asserter::new());
+            push_chain_id(&l1, 1);
+            let mut validator = two_chain_validator(&l1, &l2);
+            validator
+                .sim_rpc_urls
+                .insert(ChainRole::L1, l1_sim_url.clone());
+            // L2 has a simulation endpoint but no chain RPC provider (e.g. a malformed
+            // L2_HTTP_RPC).
+            Arc::get_mut(&mut validator.providers)
+                .unwrap()
+                .remove(&ChainRole::L2);
+            validator
+                .sim_rpc_urls
+                .insert(ChainRole::L2, unanswering_url().await);
+            validator
+                .check_sim_endpoints()
+                .await
+                .unwrap_or_else(|e| panic!("{l1_sim_url}: {e}"));
+        }
     }
 
-    /// A local URL nothing listens on: a port the OS handed out, then released.
-    async fn closed_port_url() -> String {
+    /// A local URL whose server drops every connection without answering. The listener stays
+    /// bound for the test's lifetime, so no other test can take its port; a port released for
+    /// "nothing listens here" could be handed to another test's server and answer.
+    async fn unanswering_url() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        url
     }
 
     /// Serves `eth_chainId` = `chain_id` over HTTP on a local port, for one connection per request.
@@ -1558,9 +1574,32 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
+                // Read the whole request: headers, then content-length bytes of body. A single
+                // read may return only the headers when the client writes the body separately.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    // Located in the raw bytes, so `end` is a byte offset into `buf`.
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&buf[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf);
                 let id = request
                     .split("\"id\":")
                     .nth(1)
