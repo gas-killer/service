@@ -44,7 +44,8 @@ jobs:
         #     block at all. run_e2e_test.sh asserts both halves: step 7a that a direct call
         #     exceeds the block limit, step 10b that the same transition's verifyAndUpdate
         #     receipt used a small fraction of one. Needs prestate-net (a struct-log trace of
-        #     that call exhausts the container) and an anvil whose execution cap is lifted.
+        #     that call exhausts the container) and an anvil whose execution cap is lifted, which
+        #     under Amsterdam it no longer is, so this leg runs Osaka (see its entry).
         #   - NESTED settlement, built from the SDK at NESTED_SDK_REF: the chain with a second
         #     root sharing its callees, the cycle, and the deposit whose NESTED op forwards ETH,
         #     each asserted to settle as a tree; then the chain with the flag off, settling flat.
@@ -61,7 +62,11 @@ jobs:
           - state_encoding: prestate-net
             e2e_example: onchain-life
             sim_profile: unbounded
-            anvil_extra_args: --disable-block-gas-limit
+            # Osaka, and the analyzer pinned to match: under Amsterdam anvil caps a call's
+            # regular gas at 16.7M even with the block limit lifted, so the ~49.7M step would run
+            # out of gas. reth v2.7.0, which production runs, lifts that cap for calls.
+            anvil_extra_args: --disable-block-gas-limit --hardfork osaka
+            analyzer_spec: Osaka
           - state_encoding: canonical
             e2e_example: nested-chain
             nested_sdk: true
@@ -158,6 +163,7 @@ jobs:
           # Unset on every leg but the unbounded one, where an empty value means the default.
           GK_SIM_PROFILE: ${{ matrix.sim_profile || 'chain' }}
           ANVIL_EXTRA_ARGS: ${{ matrix.anvil_extra_args }}
+          GAS_ANALYZER_SPEC: ${{ matrix.analyzer_spec }}
           E2E_PARALLEL: ${{ matrix.parallel || 'false' }}
           NESTED_SETTLEMENT: ${{ matrix.nested_settlement || 'false' }}
           E2E_NESTED_SHARED: ${{ matrix.nested_shared || 'false' }}
