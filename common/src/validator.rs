@@ -133,6 +133,16 @@ impl DeterministicFailure {
     }
 }
 
+/// `request` as gas-analyzer's `TransactionRequest`. gas-analyzer is on alloy 2 (for Glamsterdam,
+/// gas-analyzer#217) while the service stays on alloy 1 with commonware-restaking, so the two
+/// `TransactionRequest`s are different types. Both serialize to the standard JSON-RPC call
+/// object, so a JSON round trip carries every field across; the target type comes from the call
+/// site.
+fn to_analyzer_request<T: serde::de::DeserializeOwned>(request: &TransactionRequest) -> Result<T> {
+    let json = serde_json::to_value(request)?;
+    Ok(serde_json::from_value(json)?)
+}
+
 /// Wraps a gas-analyzer error as context rather than restringifying it, so
 /// [`ValidationErrorClass::of`] can still find an [`gas_analyzer::EvmFailure`] in its chain.
 fn gas_analysis_failed(error: anyhow::Error) -> anyhow::Error {
@@ -968,7 +978,7 @@ impl GasKillerValidator {
         let analysis = call_to_encoded_state_updates_with_evmsketch_profiled(
             &self.executor_cache,
             rpc_url,
-            tx_request,
+            to_analyzer_request(&tx_request)?,
             block_height,
             self.state_encoding,
             self.sim_profile,
@@ -1223,7 +1233,7 @@ impl GasKillerValidator {
         let tree = call_to_frame_tree_with_evmsketch(
             &self.executor_cache,
             rpc_url,
-            tx_request,
+            to_analyzer_request(&tx_request)?,
             task.block_height,
             self.state_encoding,
             self.sim_profile,
