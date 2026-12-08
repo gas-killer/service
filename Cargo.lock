@@ -4628,7 +4628,7 @@ checksum = "42012b0f064e01aa58b545fe3727f90f7dd4020f4a3ea735b50344965f5a57e9"
 [[package]]
 name = "gas-analyzer-core"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer?rev=d37329fc304b4fb76e5f42365235908c2c060bd5#d37329fc304b4fb76e5f42365235908c2c060bd5"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=954136812856a9743d5724740f4b635a18a6b661#954136812856a9743d5724740f4b635a18a6b661"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types 2.7.0",
@@ -4644,7 +4644,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-estimator"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer?rev=d37329fc304b4fb76e5f42365235908c2c060bd5#d37329fc304b4fb76e5f42365235908c2c060bd5"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=954136812856a9743d5724740f4b635a18a6b661#954136812856a9743d5724740f4b635a18a6b661"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -4661,7 +4661,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-evmsketch"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer?rev=d37329fc304b4fb76e5f42365235908c2c060bd5#d37329fc304b4fb76e5f42365235908c2c060bd5"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=954136812856a9743d5724740f4b635a18a6b661#954136812856a9743d5724740f4b635a18a6b661"
 dependencies = [
  "alloy 2.7.0",
  "alloy-eips 2.7.0",
@@ -4690,7 +4690,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-rpc"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer?rev=d37329fc304b4fb76e5f42365235908c2c060bd5#d37329fc304b4fb76e5f42365235908c2c060bd5"
+source = "git+https://github.com/gas-killer/gas-analyzer?rev=954136812856a9743d5724740f4b635a18a6b661#954136812856a9743d5724740f4b635a18a6b661"
 dependencies = [
  "alloy 2.7.0",
  "alloy-eips 2.7.0",

@@ -45,7 +45,7 @@ eigen-services-operatorsinfo = "2.0.0"
 eigen-utils = "2.0.0"
 futures = "0.3.31"
 futures-util = "0.3.31"
-gas-analyzer = { git = "https://github.com/gas-killer/gas-analyzer", package = "gas-analyzer-evmsketch", rev = "d37329fc304b4fb76e5f42365235908c2c060bd5" }
+gas-analyzer = { git = "https://github.com/gas-killer/gas-analyzer", package = "gas-analyzer-evmsketch", rev = "954136812856a9743d5724740f4b635a18a6b661" }
 gas-killer-common = { path = "common" }
 governor = "0.10.4"
 hex = "0.4"
