@@ -838,6 +838,7 @@ fn parse_wei(raw: &str) -> Result<U256, DynError> {
 
 #[tokio::main]
 async fn main() -> Result<(), DynError> {
+    gas_killer_common::tls::install_crypto_provider();
     dotenv::dotenv().ok();
     let cli = Cli::parse();
 

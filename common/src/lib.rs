@@ -10,6 +10,7 @@ pub mod peer_resolve;
 pub mod providers;
 pub mod schnorr;
 pub mod task_data;
+pub mod tls;
 pub mod trace_pool;
 pub mod validator;
 

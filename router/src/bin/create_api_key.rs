@@ -28,6 +28,7 @@ const DEFAULT_URL: &str = "http://localhost:8080";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    gas_killer_common::tls::install_crypto_provider();
     let matches = Command::new("create_api_key")
         .about("Mint a Gas Killer API key via the router admin API (defaults to in-cluster http://localhost:8080)")
         .arg(

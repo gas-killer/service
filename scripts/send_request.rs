@@ -53,6 +53,7 @@ async fn read_transition_count<P: Provider>(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    gas_killer_common::tls::install_crypto_provider();
     dotenv::dotenv().ok();
 
     // Checked before any deployment or RPC work: a stale `GAS_KILLER_TRIGGER_URL` is otherwise

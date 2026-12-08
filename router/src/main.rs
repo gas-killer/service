@@ -52,6 +52,7 @@ const MAX_MESSAGE_SIZE: u32 = 1024 * 1024; // 1 MB
 const SCHNORR_CHANNEL: u64 = 2;
 
 fn main() {
+    gas_killer_common::tls::install_crypto_provider();
     if let Err(e) = gas_killer_common::log_redact::init_logging() {
         eprintln!("failed to install the log subscriber: {e}");
     }
