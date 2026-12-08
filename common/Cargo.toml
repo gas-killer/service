@@ -7,6 +7,7 @@ edition.workspace = true
 # Ethereum / Alloy (for bindings)
 alloy = { workspace = true }
 alloy-eips = { workspace = true }
+rustls = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-signer = { workspace = true }

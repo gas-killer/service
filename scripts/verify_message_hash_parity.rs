@@ -22,6 +22,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    gas_killer_common::tls::install_crypto_provider();
     dotenv::dotenv().ok();
 
     let rpc = env::var("HTTP_RPC").map_err(|_| "HTTP_RPC environment variable is required")?;

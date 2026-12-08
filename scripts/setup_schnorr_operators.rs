@@ -42,6 +42,7 @@ struct OperatorKeyFile {
 
 #[tokio::main]
 async fn main() -> Result<(), DynError> {
+    gas_killer_common::tls::install_crypto_provider();
     dotenv::dotenv().ok();
 
     let http_rpc = env::var("HTTP_RPC").map_err(|_| "HTTP_RPC environment variable is required")?;

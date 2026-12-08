@@ -954,6 +954,7 @@ fn resolve_from_address(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    gas_killer_common::tls::install_crypto_provider();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage: run_scenario <config.toml> [--scenarios <name1,name2,...>]");

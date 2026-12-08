@@ -179,6 +179,7 @@ fn serve_health(addr: SocketAddr, state: HealthState) {
 }
 
 fn main() {
+    gas_killer_common::tls::install_crypto_provider();
     if let Err(e) = gas_killer_common::log_redact::init_logging() {
         eprintln!("failed to install the log subscriber: {e}");
     }
