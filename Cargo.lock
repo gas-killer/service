@@ -3984,7 +3984,7 @@ checksum = "42012b0f064e01aa58b545fe3727f90f7dd4020f4a3ea735b50344965f5a57e9"
 [[package]]
 name = "gas-analyzer-core"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer#57317e710d9c54cf829f320c948d9ffee1411895"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types",
@@ -4000,7 +4000,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-estimator"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer#57317e710d9c54cf829f320c948d9ffee1411895"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -4017,7 +4017,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-evmsketch"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer#57317e710d9c54cf829f320c948d9ffee1411895"
 dependencies = [
  "alloy",
  "alloy-eips",
@@ -4046,7 +4046,7 @@ dependencies = [
 [[package]]
 name = "gas-analyzer-rpc"
 version = "0.1.0"
-source = "git+https://github.com/gas-killer/gas-analyzer#af341e7c752cccc0a98bb68394e3ade88dae1c3c"
+source = "git+https://github.com/gas-killer/gas-analyzer#57317e710d9c54cf829f320c948d9ffee1411895"
 dependencies = [
  "alloy",
  "alloy-eips",
@@ -8785,7 +8785,7 @@ dependencies = [
 [[package]]
 name = "sp1-cc-client-executor"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/sp1-contract-call?rev=78ca0fa8c2df70e0f4c872301a932a3dd40e69bd#78ca0fa8c2df70e0f4c872301a932a3dd40e69bd"
+source = "git+https://github.com/gas-killer/sp1-contract-call?rev=78ca0fa8c2df70e0f4c872301a932a3dd40e69bd#78ca0fa8c2df70e0f4c872301a932a3dd40e69bd"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8820,7 +8820,7 @@ dependencies = [
 [[package]]
 name = "sp1-cc-host-executor"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/sp1-contract-call?rev=78ca0fa8c2df70e0f4c872301a932a3dd40e69bd#78ca0fa8c2df70e0f4c872301a932a3dd40e69bd"
+source = "git+https://github.com/gas-killer/sp1-contract-call?rev=78ca0fa8c2df70e0f4c872301a932a3dd40e69bd#78ca0fa8c2df70e0f4c872301a932a3dd40e69bd"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
