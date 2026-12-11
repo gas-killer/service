@@ -911,7 +911,8 @@
               "integer",
               "null"
             ],
-            "format": "int64"
+            "format": "int64",
+            "description": "Unix timestamp of the key's most recent successful authentication, or `None` if it has\nnever authenticated. Refreshed at most once per `API_KEY_LAST_USED_REFRESH_SECONDS`\n(default 60), so it may trail the latest use by up to that interval."
           },
           "invalid_at": {
             "type": [

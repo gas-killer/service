@@ -48,6 +48,9 @@ pub struct ApiKeyMetadata {
     pub id: String,
     pub label: Option<String>,
     pub created_at: i64,
+    /// Unix timestamp of the key's most recent successful authentication, or `None` if it has
+    /// never authenticated. Refreshed at most once per `API_KEY_LAST_USED_REFRESH_SECONDS`
+    /// (default 60), so it may trail the latest use by up to that interval.
     pub last_used: Option<i64>,
     /// Unix timestamp at which the key expires, or `None` if it never expires. Listed keys are
     /// always still valid, so this is only ever null or a future time.
@@ -74,7 +77,8 @@ pub struct AuthenticatedKey {
 /// name. Both are the same `401` to the caller.
 #[derive(Debug, Clone)]
 pub enum KeyVerdict {
-    /// The key is valid; `last_used` has been stamped.
+    /// The key is valid; `last_used` has been refreshed if it was older than the store's refresh
+    /// interval.
     Valid(AuthenticatedKey),
     /// A key this router issued that no longer authenticates — revoked or past its expiry — named
     /// by its public id so the rejection can be attributed. `last_used` is left untouched, so a
@@ -210,31 +214,63 @@ impl SqliteStore {
     /// rate-limit ceiling), rejected but nameable, or unknown. Lookup is by hash, so the raw
     /// secret is never compared byte-wise.
     ///
-    /// One statement decides all three outcomes. Matching on `key_hash` alone means a revoked or
-    /// expired key still yields its row — that is what makes a rejection attributable — so the
-    /// validity test moves into the `SET`, stamping `last_used` only for a key that actually
-    /// authenticates, and comes back alongside the id as a flag. `invalid_at` is not assigned, so
-    /// the flag reads the same before and after the update.
+    /// The verdict comes from a read. Matching on `key_hash` alone means a revoked or expired key
+    /// still yields its row — that is what makes a rejection attributable — and its validity
+    /// comes back alongside the id as a flag.
+    ///
+    /// `last_used` is refreshed only for a valid key whose stamp is older than the store's
+    /// refresh interval (see [`SqliteStore::with_last_used_refresh`]), so steady traffic on a key
+    /// authenticates without taking SQLite's single writer lock. A single conditional `UPDATE`
+    /// would not achieve that: SQLite takes the write lock and rewrites the row even when the
+    /// value is unchanged. The refresh repeats the validity and staleness tests in its `WHERE`,
+    /// so concurrent requests on a stale key stamp it once and a key revoked in between is not
+    /// stamped. A failed refresh is logged and does not reject the request: the key already
+    /// authenticated, and `last_used` is bookkeeping.
     pub async fn verify_api_key(&self, presented: &str) -> anyhow::Result<KeyVerdict> {
         let key_hash = hash_key(presented);
+        let refresh_secs = i64::try_from(self.last_used_refresh.as_secs()).unwrap_or(i64::MAX);
 
-        let row: Option<(String, Option<u32>, bool)> = sqlx::query_as(
-            "UPDATE api_keys \
-                SET last_used = CASE WHEN invalid_at IS NULL OR invalid_at > unixepoch() \
-                                     THEN unixepoch() ELSE last_used END \
-              WHERE key_hash = ?1 \
-             RETURNING id, rpm_limit, (invalid_at IS NULL OR invalid_at > unixepoch())",
+        let row: Option<(String, Option<u32>, bool, bool)> = sqlx::query_as(
+            "SELECT id, rpm_limit, \
+                    (invalid_at IS NULL OR invalid_at > unixepoch()), \
+                    (last_used IS NULL OR last_used <= unixepoch() - ?2) \
+               FROM api_keys WHERE key_hash = ?1",
         )
         .bind(&key_hash)
+        .bind(refresh_secs)
         .fetch_optional(self.pool())
         .await
         .context("verifying api key")?;
 
         Ok(match row {
-            Some((id, rpm_limit, true)) => KeyVerdict::Valid(AuthenticatedKey { id, rpm_limit }),
-            Some((id, _, false)) => KeyVerdict::Rejected { id },
+            Some((id, rpm_limit, true, stale)) => {
+                if stale {
+                    self.refresh_last_used(&key_hash, refresh_secs, &id).await;
+                }
+                KeyVerdict::Valid(AuthenticatedKey { id, rpm_limit })
+            }
+            Some((id, _, false, _)) => KeyVerdict::Rejected { id },
             None => KeyVerdict::Unknown,
         })
+    }
+
+    /// Stamps `last_used` on a valid key whose stamp is at least `refresh_secs` old, logging
+    /// rather than returning a failure. See [`verify_api_key`](Self::verify_api_key).
+    async fn refresh_last_used(&self, key_hash: &str, refresh_secs: i64, id: &str) {
+        let result = sqlx::query(
+            "UPDATE api_keys SET last_used = unixepoch() \
+              WHERE key_hash = ?1 \
+                AND (invalid_at IS NULL OR invalid_at > unixepoch()) \
+                AND (last_used IS NULL OR last_used <= unixepoch() - ?2)",
+        )
+        .bind(key_hash)
+        .bind(refresh_secs)
+        .execute(self.pool())
+        .await;
+
+        if let Err(error) = result {
+            tracing::warn!(key_id = id, %error, "failed to refresh api key last_used");
+        }
     }
 }
 
@@ -517,8 +553,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Naming the key for the audit log must not register as a use of it: the one statement
-        // stamps `last_used` only on the branch that actually authenticates.
+        // Naming the key for the audit log must not register as a use of it: `last_used` is
+        // refreshed only on the branch that actually authenticates, even though this sentinel is
+        // far older than the refresh interval.
         for _ in 0..3 {
             assert!(matches!(
                 store.verify_api_key(&created.key).await.unwrap(),
@@ -538,6 +575,108 @@ mod tests {
             Some(SENTINEL),
             "a rejected request must leave last_used where the last real use left it"
         );
+    }
+
+    /// Overwrites a key's `last_used` with `unixepoch() + offset_secs`, returning the planted value.
+    async fn plant_last_used(store: &SqliteStore, id: &str, offset_secs: i64) -> i64 {
+        sqlx::query_scalar(
+            "UPDATE api_keys SET last_used = unixepoch() + ?1 WHERE id = ?2 RETURNING last_used",
+        )
+        .bind(offset_secs)
+        .bind(id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn last_used_of(store: &SqliteStore, id: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT last_used FROM api_keys WHERE id = ?1")
+            .bind(id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Rows changed so far on the store's connection. The in-memory pool holds exactly one
+    /// connection, so this counts every write the store has made.
+    async fn total_changes(store: &SqliteStore) -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_last_used_is_not_rewritten() {
+        let store = store().await;
+        let created = store.create_api_key(None, None).await.unwrap();
+        let planted = plant_last_used(&store, &created.id, -10).await;
+        let writes_before = total_changes(&store).await;
+
+        for _ in 0..5 {
+            expect_valid(store.verify_api_key(&created.key).await.unwrap());
+        }
+
+        assert_eq!(
+            total_changes(&store).await,
+            writes_before,
+            "authenticating with a fresh stamp must not write"
+        );
+        assert_eq!(last_used_of(&store, &created.id).await, Some(planted));
+    }
+
+    #[tokio::test]
+    async fn a_stale_last_used_is_refreshed_once() {
+        let store = store().await;
+        let created = store.create_api_key(None, None).await.unwrap();
+        let default_refresh =
+            gas_killer_common::config::DEFAULT_API_KEY_LAST_USED_REFRESH_SECS as i64;
+        let planted = plant_last_used(&store, &created.id, -(default_refresh + 5)).await;
+        let writes_before = total_changes(&store).await;
+
+        for _ in 0..3 {
+            expect_valid(store.verify_api_key(&created.key).await.unwrap());
+        }
+
+        let refreshed = last_used_of(&store, &created.id).await.unwrap();
+        assert!(
+            refreshed > planted,
+            "a stale stamp must be refreshed ({refreshed} <= {planted})"
+        );
+        assert_eq!(
+            total_changes(&store).await - writes_before,
+            1,
+            "only the first request after the stamp went stale should write"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_refresh_boundary_is_inclusive() {
+        let store = store()
+            .await
+            .with_last_used_refresh(std::time::Duration::from_secs(30));
+        let created = store.create_api_key(None, None).await.unwrap();
+
+        // Exactly the interval old: due. Run in the same second as the plant, which holds unless
+        // the test straddles a second boundary, so allow the refreshed value to be one later.
+        let planted = plant_last_used(&store, &created.id, -30).await;
+        expect_valid(store.verify_api_key(&created.key).await.unwrap());
+        assert!(last_used_of(&store, &created.id).await.unwrap() >= planted + 30);
+    }
+
+    #[tokio::test]
+    async fn a_zero_refresh_interval_stamps_every_authentication() {
+        let store = store()
+            .await
+            .with_last_used_refresh(std::time::Duration::ZERO);
+        let created = store.create_api_key(None, None).await.unwrap();
+        let writes_before = total_changes(&store).await;
+
+        for _ in 0..3 {
+            expect_valid(store.verify_api_key(&created.key).await.unwrap());
+        }
+
+        assert_eq!(total_changes(&store).await - writes_before, 3);
     }
 
     #[tokio::test]
