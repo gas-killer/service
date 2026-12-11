@@ -46,6 +46,9 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// Minimum age of an API key's `last_used` stamp before a successful authentication refreshes
+    /// it. See [`SqliteStore::with_last_used_refresh`].
+    last_used_refresh: Duration,
 }
 
 impl SqliteStore {
@@ -117,7 +120,22 @@ impl SqliteStore {
             "sqlite store ready"
         );
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            last_used_refresh: Duration::from_secs(
+                gas_killer_common::config::DEFAULT_API_KEY_LAST_USED_REFRESH_SECS,
+            ),
+        })
+    }
+
+    /// Sets how stale an API key's `last_used` stamp must be before a successful authentication
+    /// refreshes it (`API_KEY_LAST_USED_REFRESH_SECONDS`). Fresher stamps are left alone, so
+    /// steady traffic on a key authenticates with a read rather than a write; `Duration::ZERO`
+    /// stamps on every successful authentication. Whole seconds only, matching the stamp's
+    /// resolution.
+    pub fn with_last_used_refresh(mut self, refresh: Duration) -> Self {
+        self.last_used_refresh = refresh;
+        self
     }
 
     /// Borrows the connection pool for issuing queries.

@@ -192,7 +192,9 @@ pub async fn create_ingress(metrics: Arc<MetricsCollector>) -> Result<IngressHan
     };
     // Open the durable store and apply migrations before serving traffic. A failure here
     // aborts router startup rather than running against an unmigrated or unwritable store.
-    let store = SqliteStore::connect().await?;
+    let store = SqliteStore::connect()
+        .await?
+        .with_last_used_refresh(gas_killer_common::api_key_last_used_refresh());
 
     // Fix the re-queue's upper bound while the backlog is still exactly what a previous router
     // life left: nothing below is served yet, so no row here can be one this process accepted.

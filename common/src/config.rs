@@ -350,6 +350,27 @@ pub fn rate_limit_rpm() -> std::num::NonZeroU32 {
         })
 }
 
+/// Default minimum age of an API key's `last_used` stamp before a successful authentication
+/// refreshes it. Configurable via `API_KEY_LAST_USED_REFRESH_SECONDS`.
+///
+/// Authentication runs on every `POST /tasks`, and the store has a single writer, so stamping
+/// `last_used` on every request would serialize steady valid traffic on that write. Refreshing at
+/// most once per interval keeps authentication read-only in the steady state while leaving
+/// `last_used` accurate to within this interval, which is ample for spotting idle keys in
+/// `GET /admin/keys`.
+pub const DEFAULT_API_KEY_LAST_USED_REFRESH_SECS: u64 = 60;
+
+/// Reads the `last_used` refresh interval from `API_KEY_LAST_USED_REFRESH_SECONDS`, defaulting to
+/// [`DEFAULT_API_KEY_LAST_USED_REFRESH_SECS`] when unset or unparseable. Zero is honoured and
+/// stamps `last_used` on every successful authentication.
+pub fn api_key_last_used_refresh() -> std::time::Duration {
+    let secs = env::var("API_KEY_LAST_USED_REFRESH_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_API_KEY_LAST_USED_REFRESH_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 /// Default storage directory handed to the commonware runtime.
 ///
 /// Matches the writable data volume mounted in the container images; the runtime
