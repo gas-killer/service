@@ -10,7 +10,8 @@ alloy-eips = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-signer = { workspace = true }
-alloy-signer-local = { workspace = true }
+# `keystore`: decrypt encrypted (Web3 Secret Storage v3) secp256k1 operator keys.
+alloy-signer-local = { workspace = true, features = ["keystore"] }
 
 # Serialization
 anyhow = { workspace = true }
@@ -49,4 +50,6 @@ k256 = { version = "0.13", features = ["arithmetic"] }
 
 [dev-dependencies]
 rand = { workspace = true }
+# rand 0.8, the version alloy-signer-local's keystore encryption takes an RNG from (tests only).
+rand08 = { package = "rand", version = "0.8" }
 tempfile = { workspace = true }

@@ -730,6 +730,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "async-trait",
+ "eth-keystore",
  "k256 0.13.4",
  "rand 0.8.5",
  "thiserror 2.0.18",
@@ -2297,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-bindings"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -2312,8 +2313,9 @@ dependencies = [
 [[package]]
 name = "commonware-avs-core"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
+ "aes",
  "alloy",
  "alloy-primitives",
  "anyhow",
@@ -2331,16 +2333,22 @@ dependencies = [
  "commonware-parallel",
  "commonware-runtime",
  "commonware-utils",
+ "ctr",
  "eigen-crypto-bn254",
  "hex",
+ "pbkdf2 0.12.2",
  "rand 0.9.2",
  "rand_core 0.6.4",
+ "scrypt 0.11.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
 name = "commonware-avs-eigenlayer"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=e23266df2ee9b59c7f717b68e6af695fb6b2a278#e23266df2ee9b59c7f717b68e6af695fb6b2a278"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -3592,6 +3600,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "eth-keystore"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fda3bf123be441da5260717e0661c25a2fd9cb2b2c1d20bf2e05580047158ab"
+dependencies = [
+ "aes",
+ "ctr",
+ "digest 0.10.7",
+ "hex",
+ "hmac",
+ "pbkdf2 0.11.0",
+ "rand 0.8.5",
+ "scrypt 0.10.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3",
+ "thiserror 1.0.69",
+ "uuid 0.8.2",
+]
+
+[[package]]
 name = "ethereum-consensus"
 version = "0.1.1"
 source = "git+https://github.com/succinctlabs/ethereum-consensus?branch=dev#f71fed81d87c8efa811e3bcfd09f37f68cb37242"
@@ -4086,6 +4116,7 @@ dependencies = [
  "futures",
  "gas-analyzer-evmsketch",
  "k256 0.13.4",
+ "rand 0.8.5",
  "rand 0.9.2",
  "serde",
  "serde_json",
@@ -6257,6 +6288,15 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pbkdf2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83a0692ec44e4cf1ef28ca317f14f8f07da2d95ec3fa01f86e4467b725e60917"
+dependencies = [
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
@@ -8064,9 +8104,9 @@ dependencies = [
  "hkdf",
  "num-bigint 0.4.8",
  "num-traits",
- "pbkdf2",
+ "pbkdf2 0.12.2",
  "rand 0.8.5",
- "scrypt",
+ "scrypt 0.11.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8258,12 +8298,24 @@ dependencies = [
 
 [[package]]
 name = "scrypt"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f9e24d2b632954ded8ab2ef9fea0a0c769ea56ea98bddbafbad22caeeadf45d"
+dependencies = [
+ "hmac",
+ "pbkdf2 0.11.0",
+ "salsa20",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "scrypt"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0516a385866c09368f0b5bcd1caff3366aace790fcd46e2bb032697bb172fd1f"
 dependencies = [
  "password-hash",
- "pbkdf2",
+ "pbkdf2 0.12.2",
  "salsa20",
  "sha2 0.10.9",
 ]
@@ -10119,6 +10171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
 dependencies = [
  "getrandom 0.2.17",
+ "serde",
 ]
 
 [[package]]

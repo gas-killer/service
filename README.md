@@ -300,6 +300,20 @@ Optional environment variables:
 
 Each node also takes `--schnorr-key-file`, its secp256k1 signing key; `--key-file` is the BN254 p2p transport identity. See the Schnorr section of `helm/gas-killer/README.md`.
 
+Key files (router and node) can be plaintext or encrypted:
+
+- **Plaintext**: `{"privateKey": "..."}`, as the Docker setup and `generate_key` write them.
+- **Encrypted**: the keystores `eigenlayer keys create` writes. Use a `--key-type bls` keystore for `--key-file` and a `--key-type ecdsa` keystore for `--schnorr-key-file`. A BLS keystore passed as `--schnorr-key-file` is refused.
+
+Passwords for encrypted keystores:
+
+| Key | Password file flag | Environment fallback |
+|---|---|---|
+| `--key-file` (router and node) | `--key-password-file` | `BLS_KEY_PASSWORD` |
+| `--schnorr-key-file` (node) | `--schnorr-key-password-file` | `SCHNORR_KEY_PASSWORD` |
+
+Prefer the password file, mounted from a secret, over the environment variable. A process's environment stays readable for its whole life (`/proc/<pid>/environ`, and in Kubernetes the pod spec), while a file can be kept out of both. A trailing newline in a password file is ignored. A plaintext file needs no password, and the format can be switched one node at a time: the key itself, and so the operator's registration, is the same either way.
+
 Operator (node) key files are generated automatically by the Docker setup and do not need to be set manually.
 
 ### Metrics

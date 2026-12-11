@@ -14,7 +14,7 @@ use axum::{
     Router, extract::State, http::StatusCode, http::header, response::IntoResponse, routing::get,
 };
 use clap::{Arg, Command};
-use commonware_avs_core::bn254::{Bn254, PublicKey, get_signer};
+use commonware_avs_core::bn254::{Bn254, PublicKey};
 use commonware_cryptography::Signer as _;
 use commonware_p2p::authenticated::lookup::{self, Network};
 use commonware_p2p::{Address, AddressableManager as _};
@@ -25,9 +25,8 @@ use gas_killer_common::peer_resolve::{peer_address, warn_if_unresolvable};
 use gas_killer_common::{
     APPLICATION_NAMESPACE, ConfigMetrics, GasKillerValidator, OrchestratorConfig,
     SpeculativePrebuildConfig, TraceRuntime, ValidatorMetrics, config_fingerprint,
-    get_operator_states, load_key_from_file, load_orchestrator_config, p2p_message_backlog,
-    round_timeout, schnorr_messages_per_second, storage_directory, validation_concurrency,
-    worker_threads,
+    get_operator_states, load_orchestrator_config, p2p_message_backlog, round_timeout,
+    schnorr_messages_per_second, storage_directory, validation_concurrency, worker_threads,
 };
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -133,8 +132,11 @@ fn configure_identity(matches: &clap::ArgMatches) -> (Bn254, u16) {
     let port = matches
         .get_one::<String>("port")
         .expect("Please provide port");
-    let key = load_key_from_file(key_file);
-    let signer = get_signer(&key);
+    let password_file = matches
+        .get_one::<String>("key-password-file")
+        .map(String::as_str);
+    let signer = gas_killer_common::keys::load_bn254_signer(key_file, password_file)
+        .unwrap_or_else(|e| panic!("could not load the BN254 identity key: {e:#}"));
     let port = port.parse::<u16>().expect("Port not well-formed");
     tracing::info!(port, "loaded identity");
     (signer, port)
@@ -199,11 +201,18 @@ fn main() {
     // Parse arguments
     let matches = Command::new("gas-killer-node")
         .about("Gas Killer AVS node - aggregate-Schnorr signing participant")
+        .arg(Arg::new("key-file").long("key-file").required(true).help(
+            "Path to the BN254 p2p identity key: an encrypted EigenLayer BLS keystore, \
+                     or a plaintext {\"privateKey\": ...} file",
+        ))
         .arg(
-            Arg::new("key-file")
-                .long("key-file")
-                .required(true)
-                .help("Path to the JSON file containing the BN254 p2p identity key"),
+            Arg::new("key-password-file")
+                .long("key-password-file")
+                .required(false)
+                .help(
+                    "File containing the password for an encrypted --key-file \
+                     (default: the BLS_KEY_PASSWORD environment variable)",
+                ),
         )
         .arg(
             Arg::new("port")
@@ -222,7 +231,17 @@ fn main() {
                 .long("schnorr-key-file")
                 .required(true)
                 .help(
-                    "Path to the JSON file containing the operator's secp256k1 Schnorr signing key",
+                    "Path to the operator's secp256k1 Schnorr signing key: an encrypted EigenLayer \
+                     ECDSA keystore, or a plaintext {\"privateKey\": ...} file",
+                ),
+        )
+        .arg(
+            Arg::new("schnorr-key-password-file")
+                .long("schnorr-key-password-file")
+                .required(false)
+                .help(
+                    "File containing the password for an encrypted --schnorr-key-file \
+                     (default: the SCHNORR_KEY_PASSWORD environment variable)",
                 ),
         )
         .get_matches();
@@ -234,12 +253,15 @@ fn main() {
     // The node signs with a separate secp256k1 operator key; the BN254 --key-file identity is only
     // the p2p transport key. Loaded here so the async closure below does not capture the CLI
     // matches.
-    let schnorr_key = gas_killer_common::schnorr::private_key_from_hex(&load_key_from_file(
+    let schnorr_key = gas_killer_common::keys::load_schnorr_key(
         matches
             .get_one::<String>("schnorr-key-file")
             .expect("--schnorr-key-file is required"),
-    ))
-    .expect("schnorr key is not a valid secp256k1 scalar");
+        matches
+            .get_one::<String>("schnorr-key-password-file")
+            .map(String::as_str),
+    )
+    .unwrap_or_else(|e| panic!("could not load the Schnorr signing key: {e:#}"));
 
     // Start runtime
     runner.start(|context: tokio::Context| async move {
