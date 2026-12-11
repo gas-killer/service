@@ -312,7 +312,7 @@ Passwords for encrypted keystores:
 | `--key-file` (router and node) | `--key-password-file` | `BLS_KEY_PASSWORD` |
 | `--schnorr-key-file` (node) | `--schnorr-key-password-file` | `SCHNORR_KEY_PASSWORD` |
 
-A trailing newline in a password file is ignored. A plaintext file needs no password, and the format can be switched one node at a time: the key itself, and so the operator's registration, is the same either way.
+Prefer the password file, mounted from a secret, over the environment variable. A process's environment stays readable for its whole life (`/proc/<pid>/environ`, and in Kubernetes the pod spec), while a file can be kept out of both. A trailing newline in a password file is ignored. A plaintext file needs no password, and the format can be switched one node at a time: the key itself, and so the operator's registration, is the same either way.
 
 Operator (node) key files are generated automatically by the Docker setup and do not need to be set manually.
 
