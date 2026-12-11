@@ -26,9 +26,11 @@ axum = "0.7"
 bytes = "1.10.1"
 clap = "4.5.37"
 commonware-actor = "2026.5.0"
-commonware-avs-bindings = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "f10632b4889a78e398a39cfc8404f063d779ba51" }
-commonware-avs-core = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "f10632b4889a78e398a39cfc8404f063d779ba51" }
-commonware-avs-eigenlayer = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "f10632b4889a78e398a39cfc8404f063d779ba51" }
+# commonware-restaking v0.4.0. Pinned by commit rather than `tag`: a tag can be moved, and
+# `cargo update` would follow it. Bump to a release's commit, and update this comment.
+commonware-avs-bindings = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "ca0305c546a48e6482cea4063403291237143461" }
+commonware-avs-core = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "ca0305c546a48e6482cea4063403291237143461" }
+commonware-avs-eigenlayer = { git = "https://github.com/BreadchainCoop/commonware-restaking", rev = "ca0305c546a48e6482cea4063403291237143461" }
 commonware-codec = "2026.5.0"
 commonware-cryptography = "2026.5.0"
 commonware-math = "2026.5.0"

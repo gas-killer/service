@@ -2298,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-bindings"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=f10632b4889a78e398a39cfc8404f063d779ba51#f10632b4889a78e398a39cfc8404f063d779ba51"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -2313,7 +2313,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-core"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=f10632b4889a78e398a39cfc8404f063d779ba51#f10632b4889a78e398a39cfc8404f063d779ba51"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
  "aes",
  "alloy",
@@ -2348,7 +2348,7 @@ dependencies = [
 [[package]]
 name = "commonware-avs-eigenlayer"
 version = "0.1.0"
-source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=f10632b4889a78e398a39cfc8404f063d779ba51#f10632b4889a78e398a39cfc8404f063d779ba51"
+source = "git+https://github.com/BreadchainCoop/commonware-restaking?rev=ca0305c546a48e6482cea4063403291237143461#ca0305c546a48e6482cea4063403291237143461"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
