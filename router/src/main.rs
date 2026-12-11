@@ -9,7 +9,7 @@ use ::tokio::net::TcpListener;
 use ark_bn254::G2Affine;
 use ark_serialize::CanonicalDeserialize;
 use clap::{Arg, Command};
-use commonware_avs_core::bn254::{PublicKey, get_signer};
+use commonware_avs_core::bn254::PublicKey;
 use commonware_cryptography::Signer as _;
 use commonware_p2p::authenticated::lookup::{self, Network};
 use commonware_p2p::{Address, AddressableManager as _};
@@ -24,8 +24,8 @@ use gas_killer_common::peer_resolve::{peer_address, warn_if_unresolvable};
 use gas_killer_common::{
     APPLICATION_NAMESPACE, ConfigMetrics, GasKillerValidator, IngressStalenessWindow,
     SpeculativePrebuildConfig, TraceRuntime, ValidatorMetrics, config_fingerprint,
-    load_key_from_file, max_in_flight_tasks, p2p_message_backlog, quorum_threshold_fraction,
-    rebroadcast_interval, round_timeout, schnorr_messages_per_second, schnorr_stage_timeout,
+    max_in_flight_tasks, p2p_message_backlog, quorum_threshold_fraction, rebroadcast_interval,
+    round_timeout, schnorr_messages_per_second, schnorr_stage_timeout,
     schnorr_straggler_margin_percent, schnorr_trace_timeout, storage_directory, task_ttl,
     worker_threads,
 };
@@ -65,11 +65,18 @@ fn main() {
                 .value_delimiter(',')
                 .value_parser(clap::value_parser!(String)),
         )
+        .arg(Arg::new("key-file").long("key-file").required(true).help(
+            "Path to the router's BN254 p2p identity key: an encrypted EigenLayer BLS \
+                     keystore, or a plaintext {\"privateKey\": ...} file",
+        ))
         .arg(
-            Arg::new("key-file")
-                .long("key-file")
-                .required(true)
-                .help("Path to the JSON file containing the router BN254 p2p identity key"),
+            Arg::new("key-password-file")
+                .long("key-password-file")
+                .required(false)
+                .help(
+                    "File containing the password for an encrypted --key-file \
+                     (default: the BLS_KEY_PASSWORD environment variable)",
+                ),
         )
         .arg(
             Arg::new("port")
@@ -86,8 +93,11 @@ fn main() {
     let port = matches
         .get_one::<String>("port")
         .expect("--port is required");
-    let key = load_key_from_file(key_file);
-    let signer = get_signer(&key);
+    let password_file = matches
+        .get_one::<String>("key-password-file")
+        .map(String::as_str);
+    let signer = gas_killer_common::keys::load_bn254_signer(key_file, password_file)
+        .unwrap_or_else(|e| panic!("could not load the router key: {e:#}"));
     let port = port.parse::<u16>().expect("Port not well-formed");
     tracing::info!(port, "loaded port");
 
