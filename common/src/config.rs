@@ -102,13 +102,6 @@ where
     ))
 }
 
-/// A private key stored in a JSON file (the BN254 p2p identity or the secp256k1 Schnorr key)
-#[derive(Debug, Serialize, Deserialize)]
-#[allow(non_snake_case)]
-pub struct KeyConfig {
-    pub privateKey: String,
-}
-
 /// Configuration for connecting to the orchestrator
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(non_snake_case)]
@@ -120,19 +113,6 @@ pub struct OrchestratorConfig {
     pub port: String,
     #[serde(default)]
     pub address: Option<String>,
-}
-
-/// Loads a hex private key from a JSON file
-///
-/// # Arguments
-/// * `path` - Path to the JSON file containing the key
-///
-/// # Panics
-/// Panics if the file cannot be read or parsed
-pub fn load_key_from_file(path: &str) -> String {
-    let contents = fs::read_to_string(path).expect("Could not read key file");
-    let config: KeyConfig = serde_json::from_str(&contents).expect("Could not parse key file");
-    config.privateKey
 }
 
 /// Loads orchestrator configuration from a JSON file
